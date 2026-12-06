@@ -149,6 +149,45 @@ impl Palette {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+enum FontPreset {
+    ZhiSong,    // 默认：霞鹜新致宋 + 霞鹜文楷补全
+    WenKai,     // 霞鹜文楷 + 霞鹜新致宋补全
+    STFangsong, // 华文仿宋（读取本地系统字体）
+    SystemSans, // 微软雅黑 / 系统无衬线
+}
+
+impl FontPreset {
+    fn from_str(s: &str) -> Self {
+        match s.to_ascii_lowercase().as_str() {
+            "wenkai" => FontPreset::WenKai,
+            "stfangsong" => FontPreset::STFangsong,
+            "system" => FontPreset::SystemSans,
+            _ => FontPreset::ZhiSong,
+        }
+    }
+    fn code(self) -> &'static str {
+        match self {
+            FontPreset::ZhiSong => "zhisong",
+            FontPreset::WenKai => "wenkai",
+            FontPreset::STFangsong => "stfangsong",
+            FontPreset::SystemSans => "system",
+        }
+    }
+    fn label(self, l: Lang) -> &'static str {
+        match (l, self) {
+            (Lang::Zh, FontPreset::ZhiSong) => "霞鹜新致宋",
+            (Lang::Zh, FontPreset::WenKai) => "霞鹜文楷",
+            (Lang::Zh, FontPreset::STFangsong) => "华文仿宋",
+            (Lang::Zh, FontPreset::SystemSans) => "微软雅黑",
+            (Lang::En, FontPreset::ZhiSong) => "LXGW ZhiSong",
+            (Lang::En, FontPreset::WenKai) => "LXGW WenKai",
+            (Lang::En, FontPreset::STFangsong) => "STFangsong",
+            (Lang::En, FontPreset::SystemSans) => "System Sans",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum NavTab {
     Home = 0,
     CustomFan = 1,
@@ -193,6 +232,8 @@ fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
 struct ChrultrabookApp {
     lang: Lang,
     theme_mode: ThemeMode,
+    font_preset: FontPreset,
+    loaded_font_names: Vec<String>,
     system_dark: bool,
     last_applied_dark: Option<bool>,
     icons_applied: bool,
@@ -229,8 +270,6 @@ struct ChrultrabookApp {
 
 impl ChrultrabookApp {
     fn new(cc: &eframe::CreationContext<'_>, start_minimized: bool) -> Self {
-        install_cjk_fonts(&cc.egui_ctx);
-
         let logo_img = egui::ColorImage::from_rgba_unmultiplied([128, 128], ICON_128_RGBA);
         let logo_tex = cc.egui_ctx.load_texture("app_logo", logo_img, egui::TextureOptions::LINEAR);
 
@@ -245,6 +284,8 @@ impl ChrultrabookApp {
         }
         let lang = Lang::from_str(&init_cfg.language);
         let theme_mode = ThemeMode::from_str(&init_cfg.theme);
+        let font_preset = FontPreset::from_str(&init_cfg.font);
+        let loaded_font_names = apply_font_preset(&cc.egui_ctx, font_preset);
         let system_dark = tray::platform::query_system_dark_mode();
         let init_dark = theme_mode.is_dark(system_dark);
         let pal = if init_dark { Palette::dark() } else { Palette::light() };
@@ -256,6 +297,8 @@ impl ChrultrabookApp {
         let mut app = Self {
             lang,
             theme_mode,
+            font_preset,
+            loaded_font_names,
             system_dark,
             last_applied_dark: None,
             icons_applied: false,
@@ -321,6 +364,20 @@ impl ChrultrabookApp {
                 (Lang::En, ThemeMode::Dark) => "Switched to Dark mode",
             };
             self.save_config(msg);
+        }
+    }
+
+    fn set_font(&mut self, ctx: &egui::Context, next: FontPreset) {
+        if self.font_preset != next {
+            self.font_preset = next;
+            self.cfg.font = next.code().to_string();
+            self.loaded_font_names = apply_font_preset(ctx, next);
+            let lbl = next.label(self.lang);
+            let msg = match self.lang {
+                Lang::Zh => format!("已切换界面字体为「{lbl}」"),
+                Lang::En => format!("Font switched to {lbl}"),
+            };
+            self.save_config(&msg);
         }
     }
 
@@ -1361,6 +1418,26 @@ impl ChrultrabookApp {
             });
             ui.add_space(10.0);
             ui.horizontal(|ui| {
+                ui.label(RichText::new(l.t("界面字体", "Font Family")).color(p.text_secondary));
+                ui.add_space(12.0);
+                let mut picked_font = None;
+                for fp in [FontPreset::ZhiSong, FontPreset::WenKai, FontPreset::STFangsong, FontPreset::SystemSans] {
+                    if segmented_pill(ui, p, fp.label(l), self.font_preset == fp, 88.0).clicked() {
+                        picked_font = Some(fp);
+                    }
+                }
+                if let Some(fp) = picked_font {
+                    self.set_font(ui.ctx(), fp);
+                }
+            });
+            if !self.loaded_font_names.is_empty() {
+                ui.label(RichText::new(match l {
+                    Lang::Zh => format!("当前生效字体链：{}", self.loaded_font_names.join(" → ")),
+                    Lang::En => format!("Active font fallback chain: {}", self.loaded_font_names.join(" -> ")),
+                }).size(11.5).color(p.text_muted));
+            }
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
                 ui.label(RichText::new(l.t("界面缩放", "Interface Scale")).color(p.text_secondary));
                 ui.add_space(12.0);
                 for (scale, lbl) in [(0.9, "90%"), (1.0, "100%"), (1.15, "115%"), (1.25, "125%"), (1.5, "150%")] {
@@ -1452,6 +1529,8 @@ impl eframe::App for ChrultrabookApp {
         }
 
         egui::SidePanel::left("nav_panel")
+            .resizable(false)
+            .show_separator_line(false)
             .exact_width(196.0)
             .frame(
                 egui::Frame::new()
@@ -1611,22 +1690,77 @@ fn draw_sparkline(ui: &mut egui::Ui, p: &Palette, data: &VecDeque<f32>, min_v: f
     }
 }
 
-fn install_cjk_fonts(ctx: &egui::Context) {
-    let mut fonts = egui::FontDefinitions::default();
-    let candidates = [
-        r"C:\Windows\Fonts\msyh.ttc",
-        r"C:\Windows\Fonts\simhei.ttf",
-        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-    ];
-    for p in candidates {
-        if let Ok(bytes) = fs::read(p) {
-            fonts.font_data.insert("cjk".to_owned(), Arc::new(egui::FontData::from_owned(bytes)));
-            fonts.families.entry(egui::FontFamily::Proportional).or_default().insert(0, "cjk".to_owned());
-            fonts.families.entry(egui::FontFamily::Monospace).or_default().push("cjk".to_owned());
-            break;
+fn find_font_file(filenames: &[&str]) -> Option<(String, Vec<u8>)> {
+    let mut search_dirs: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(exe) = env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            search_dirs.push(dir.join("fonts"));
         }
     }
+    search_dirs.push(Config::data_dir().join("fonts"));
+    if let Ok(local_app) = env::var("LOCALAPPDATA") {
+        search_dirs.push(std::path::PathBuf::from(local_app).join("Microsoft").join("Windows").join("Fonts"));
+    }
+    #[cfg(windows)]
+    search_dirs.push(std::path::PathBuf::from(r"C:\Windows\Fonts"));
+    #[cfg(not(windows))]
+    {
+        search_dirs.push(std::path::PathBuf::from("/usr/share/fonts"));
+        search_dirs.push(std::path::PathBuf::from("/usr/local/share/fonts"));
+    }
+
+    for dir in &search_dirs {
+        for name in filenames {
+            let p = dir.join(name);
+            if let Ok(bytes) = fs::read(&p) {
+                return Some(((*name).to_string(), bytes));
+            }
+        }
+    }
+    None
+}
+
+fn apply_font_preset(ctx: &egui::Context, preset: FontPreset) -> Vec<String> {
+    let mut fonts = egui::FontDefinitions::default();
+    let mut loaded_names: Vec<String> = Vec::new();
+
+    let zhisong_files: &[&str] = &["LXGWNeoZhiSong.ttf", "LXGWNeoZhiSongPlus.ttf", "LXGWNeoZhiSong-Regular.ttf"];
+    let wenkai_files: &[&str] = &["LXGWWenKai-Regular.ttf", "LXGWWenKaiGB-Regular.ttf", "LXGWWenKaiLite-Regular.ttf", "LXGWWenKai-Medium.ttf"];
+    let fangsong_files: &[&str] = &["STFangsong.TTF", "STFangsong.ttf", "STFANGSO.TTF", "simfang.ttf"];
+    let sys_files: &[&str] = &["msyh.ttc", "msyh.ttf", "simhei.ttf", "NotoSansCJK-Regular.ttc"];
+
+    // Priority chain: primary + complementary fallback (default = LXGW Neo ZhiSong -> LXGW WenKai -> System)
+    let chain: Vec<(&str, &[&str])> = match preset {
+        FontPreset::ZhiSong => vec![("primary_zhisong", zhisong_files), ("fallback_wenkai", wenkai_files), ("fallback_sys", sys_files)],
+        FontPreset::WenKai => vec![("primary_wenkai", wenkai_files), ("fallback_zhisong", zhisong_files), ("fallback_sys", sys_files)],
+        FontPreset::STFangsong => vec![("primary_fangsong", fangsong_files), ("fallback_wenkai", wenkai_files), ("fallback_sys", sys_files)],
+        FontPreset::SystemSans => vec![("primary_sys", sys_files), ("fallback_wenkai", wenkai_files)],
+    };
+
+    let mut insert_keys: Vec<String> = Vec::new();
+    for (key, candidates) in chain {
+        if let Some((fname, bytes)) = find_font_file(candidates) {
+            fonts.font_data.insert(key.to_owned(), Arc::new(egui::FontData::from_owned(bytes)));
+            insert_keys.push(key.to_owned());
+            loaded_names.push(fname);
+            // Load at most primary + 1 fallback to keep memory & startup crisp
+            if insert_keys.len() >= 2 {
+                break;
+            }
+        }
+    }
+
+    let prop = fonts.families.entry(egui::FontFamily::Proportional).or_default();
+    for (idx, k) in insert_keys.iter().enumerate() {
+        prop.insert(idx, k.clone());
+    }
+    let mono = fonts.families.entry(egui::FontFamily::Monospace).or_default();
+    for k in &insert_keys {
+        mono.push(k.clone());
+    }
+
     ctx.set_fonts(fonts);
+    loaded_names
 }
 
 fn apply_fluent_theme(ctx: &egui::Context, p: &Palette, is_dark: bool) {

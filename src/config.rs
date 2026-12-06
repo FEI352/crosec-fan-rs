@@ -61,6 +61,8 @@ pub struct Config {
     pub language: String,
     /// UI theme: "system" | "dark" | "light"
     pub theme: String,
+    /// UI font preset: "zhisong" | "wenkai" | "stfangsong" | "system"
+    pub font: String,
     /// "curve" | "auto" | "fixed" | "off" | "max"
     pub mode: String,
     /// Active profile name when mode == "curve"
@@ -92,6 +94,7 @@ impl Default for Config {
         Self {
             language: "zh".into(),
             theme: "system".into(),
+            font: "zhisong".into(),
             mode: "curve".into(),
             active_profile: "Balanced".into(),
             fixed_duty: 30,
@@ -159,6 +162,9 @@ impl Config {
         }
         if !matches!(self.theme.as_str(), "system" | "dark" | "light") {
             self.theme = "system".into();
+        }
+        if !matches!(self.font.as_str(), "zhisong" | "wenkai" | "stfangsong" | "system") {
+            self.font = "zhisong".into();
         }
         self.fixed_duty = self.fixed_duty.min(100);
         self.poll_interval_ms = self.poll_interval_ms.clamp(500, 30_000);
