@@ -254,6 +254,9 @@ struct ChrultrabookApp {
     rpm_history: VecDeque<f32>,
     dragging_point: Option<usize>,
     new_profile_name: String,
+    renaming_profile: Option<String>,
+    rename_draft: String,
+    rename_focus_once: bool,
     kb_slider: u8,
     kb_synced: bool,
     sustain_lower: i32,
@@ -323,6 +326,9 @@ impl ChrultrabookApp {
             rpm_history: VecDeque::with_capacity(120),
             dragging_point: None,
             new_profile_name: String::new(),
+            renaming_profile: None,
+            rename_draft: String::new(),
+            rename_focus_once: false,
             kb_slider: 50,
             kb_synced: false,
             sustain_lower: 75,
@@ -847,25 +853,27 @@ impl ChrultrabookApp {
         ui.horizontal(|ui| {
             ui.label(RichText::new(l.t("风扇曲线", "Fan Curves")).size(21.0).strong().color(p.text_primary));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                egui::Frame::new()
-                    .fill(p.card)
-                    .stroke(Stroke::new(1.0_f32, p.border_subtle))
-                    .corner_radius(CornerRadius::same(8))
-                    .inner_margin(egui::Margin::same(3))
-                    .show(ui, |ui| {
-                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                            ui.spacing_mut().item_spacing.x = 3.0;
-                            for (sub, lbl) in [
-                                (FanSubTab::Curves, l.t("曲线编辑", "Curve")),
-                                (FanSubTab::Profiles, l.t("预设方案", "Profiles")),
-                                (FanSubTab::Tuning, l.t("高级参数", "Tuning")),
-                            ] {
-                                if segmented_pill(ui, p, lbl, self.fan_subtab == sub, 72.0).clicked() {
-                                    next_sub = Some(sub);
+                ui.allocate_ui(Vec2::new(228.0, 32.0), |ui| {
+                    egui::Frame::new()
+                        .fill(p.card)
+                        .stroke(Stroke::new(1.0_f32, p.border_subtle))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(egui::Margin::same(3))
+                        .show(ui, |ui| {
+                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 3.0;
+                                for (sub, lbl) in [
+                                    (FanSubTab::Curves, l.t("曲线编辑", "Curve")),
+                                    (FanSubTab::Profiles, l.t("预设方案", "Profiles")),
+                                    (FanSubTab::Tuning, l.t("高级参数", "Tuning")),
+                                ] {
+                                    if segmented_pill(ui, p, lbl, self.fan_subtab == sub, 72.0).clicked() {
+                                        next_sub = Some(sub);
+                                    }
                                 }
-                            }
+                            });
                         });
-                    });
+                });
             });
         });
         if let Some(ns) = next_sub {
@@ -976,12 +984,20 @@ impl ChrultrabookApp {
     fn render_fan_profiles_subtab(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let l = self.lang;
         full_card(ui, p, |ui| {
-            ui.label(RichText::new(l.t("已保存的温控方案", "Saved Profiles")).size(14.0).strong().color(p.text_primary));
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(l.t("已保存的温控方案", "Saved Profiles")).size(14.0).strong().color(p.text_primary));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(RichText::new(l.t("双击方案名或点击重命名即可改名", "Double-click name or click Rename to edit")).size(11.5).color(p.text_muted));
+                });
+            });
             ui.add_space(10.0);
             let mut action: Option<(&str, String)> = None;
+            let mut commit_rename: Option<(String, String)> = None;
+            let mut cancel_rename = false;
             let profiles_snapshot = self.cfg.profiles.clone();
             for prof in &profiles_snapshot {
                 let is_active = prof.name == self.cfg.active_profile;
+                let is_editing = self.renaming_profile.as_deref() == Some(prof.name.as_str());
                 let disp = self.profile_display_name(&prof.name);
                 egui::Frame::new()
                     .fill(p.subtle)
@@ -991,27 +1007,103 @@ impl ChrultrabookApp {
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new(&disp).size(14.0).strong().color(p.text_primary));
-                            ui.label(RichText::new(match l {
-                                Lang::Zh => format!("{} 个节点", prof.curve.len()),
-                                Lang::En => format!("{} points", prof.curve.len()),
-                            }).size(12.0).color(p.text_muted));
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if profiles_snapshot.len() > 1 && subtle_button(ui, p, l.t("删除", "Delete")).clicked() {
-                                    action = Some(("delete", prof.name.clone()));
+                            if is_editing {
+                                let te = ui.add(
+                                    egui::TextEdit::singleline(&mut self.rename_draft)
+                                        .desired_width(180.0)
+                                        .id_salt(("rename_prof_input", &prof.name)),
+                                );
+                                if self.rename_focus_once {
+                                    te.request_focus();
+                                    self.rename_focus_once = false;
                                 }
-                                if primary_button(ui, p, l.t("启用", "Apply")).clicked() {
-                                    action = Some(("apply", prof.name.clone()));
+                                let enter = te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
+                                if enter {
+                                    commit_rename = Some((prof.name.clone(), self.rename_draft.trim().to_string()));
+                                } else if esc {
+                                    cancel_rename = true;
                                 }
-                            });
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if subtle_button(ui, p, l.t("取消", "Cancel")).clicked() {
+                                        cancel_rename = true;
+                                    }
+                                    if primary_button(ui, p, l.t("保存", "Save")).clicked() {
+                                        commit_rename = Some((prof.name.clone(), self.rename_draft.trim().to_string()));
+                                    }
+                                });
+                            } else {
+                                let name_resp = ui.add(
+                                    egui::Label::new(RichText::new(&disp).size(14.0).strong().color(p.text_primary))
+                                        .sense(Sense::click()),
+                                );
+                                if name_resp.double_clicked() {
+                                    action = Some(("start_rename", prof.name.clone()));
+                                }
+                                ui.label(RichText::new(match l {
+                                    Lang::Zh => format!("{} 个节点", prof.curve.len()),
+                                    Lang::En => format!("{} points", prof.curve.len()),
+                                }).size(12.0).color(p.text_muted));
+                                if is_active {
+                                    ui.label(RichText::new(l.t("· 当前生效", "· Active")).size(12.0).color(p.blue));
+                                }
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if profiles_snapshot.len() > 1 && subtle_button(ui, p, l.t("删除", "Delete")).clicked() {
+                                        action = Some(("delete", prof.name.clone()));
+                                    }
+                                    if subtle_button(ui, p, l.t("重命名", "Rename")).clicked() {
+                                        action = Some(("start_rename", prof.name.clone()));
+                                    }
+                                    if !is_active {
+                                        if primary_button(ui, p, l.t("启用", "Apply")).clicked() {
+                                            action = Some(("apply", prof.name.clone()));
+                                        }
+                                    }
+                                });
+                            }
                         });
                     });
                 ui.add_space(6.0);
             }
+            if cancel_rename {
+                self.renaming_profile = None;
+                self.rename_draft.clear();
+            }
+            if let Some((old_name, new_name)) = commit_rename {
+                self.renaming_profile = None;
+                self.rename_draft.clear();
+                if new_name.is_empty() {
+                    self.set_banner(l.t("方案名称不能为空", "Profile name cannot be empty"));
+                } else if new_name == old_name {
+                    // no-op
+                } else if self.cfg.profiles.iter().any(|pr| pr.name.eq_ignore_ascii_case(&new_name)) {
+                    self.set_banner(l.t("已存在同名方案", "A profile with that name already exists"));
+                } else {
+                    if let Some(pr) = self.cfg.profiles.iter_mut().find(|pr| pr.name == old_name) {
+                        pr.name = new_name.clone();
+                    }
+                    if self.cfg.active_profile == old_name {
+                        self.cfg.active_profile = new_name.clone();
+                    }
+                    let msg = match l {
+                        Lang::Zh => format!("已将方案「{old_name}」重命名为「{new_name}」"),
+                        Lang::En => format!("Renamed profile '{old_name}' to '{new_name}'"),
+                    };
+                    self.save_config(&msg);
+                }
+            }
             if let Some((act, name)) = action {
                 match act {
+                    "start_rename" => {
+                        self.renaming_profile = Some(name.clone());
+                        self.rename_draft = name;
+                        self.rename_focus_once = true;
+                    }
                     "apply" => self.set_mode("curve", None, Some(name)),
                     "delete" => {
+                        if self.renaming_profile.as_deref() == Some(name.as_str()) {
+                            self.renaming_profile = None;
+                        }
                         self.cfg.profiles.retain(|pr| pr.name != name);
                         if self.cfg.active_profile == name {
                             let first = self.cfg.profiles[0].name.clone();

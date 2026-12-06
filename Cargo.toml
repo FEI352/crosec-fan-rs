@@ -1,6 +1,6 @@
 [package]
 name = "crosec-fan"
-version = "0.2.5"
+version = "0.2.6"
 edition = "2021"
 description = "Zero-subprocess native Rust Chrultrabook Tools & ChromeOS EC Fan Controller (Windows Service + Pure Rust egui Desktop/Tray GUI + Linux)"
 license = "MIT"
