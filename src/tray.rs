@@ -1,61 +1,37 @@
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub const APP_WINDOW_TITLE: &str = "Chrultrabook Tools";
 
-/// Generate a crisp 32x32 RGBA cyan fan badge icon (shared between taskbar window icon & Win32 tray icon).
-pub fn generate_fan_icon_rgba() -> Vec<u8> {
-    let size = 32usize;
-    let mut rgba = vec![0u8; size * size * 4];
-    let cx = 15.5f32;
-    let cy = 15.5f32;
-    for y in 0..size {
-        for x in 0..size {
-            let dx = x as f32 - cx;
-            let dy = y as f32 - cy;
-            let r = (dx * dx + dy * dy).sqrt();
-            let idx = (y * size + x) * 4;
-            if r > 15.2 {
-                // Transparent outside circular badge
-                rgba[idx..idx + 4].copy_from_slice(&[0, 0, 0, 0]);
-            } else if r > 13.6 {
-                // Crisp cyan ring border
-                rgba[idx..idx + 4].copy_from_slice(&[56, 189, 248, 255]);
-            } else {
-                // Dark slate interior + 5 curved fan blades + bright hub
-                let angle = dy.atan2(dx);
-                let blade_wave = (5.0 * angle + r * 0.28).sin();
-                let is_hub = r < 3.4;
-                let is_blade = r >= 3.4 && r <= 12.2 && blade_wave > 0.25;
-                if is_hub {
-                    rgba[idx..idx + 4].copy_from_slice(&[224, 242, 254, 255]);
-                } else if is_blade {
-                    rgba[idx..idx + 4].copy_from_slice(&[56, 189, 248, 255]);
-                } else {
-                    rgba[idx..idx + 4].copy_from_slice(&[18, 24, 38, 255]);
-                }
-            }
-        }
-    }
-    rgba
+pub const ICON_128_RGBA: &[u8] = include_bytes!("../assets/icon_128x128.rgba");
+pub const ICON_32_RGBA: &[u8] = include_bytes!("../assets/icon_32x32.rgba");
+
+pub fn app_icon_rgba_128() -> Vec<u8> {
+    ICON_128_RGBA.to_vec()
 }
 
 #[derive(Clone)]
 pub struct TrayController {
     pub want_quit: Arc<AtomicBool>,
     pub window_visible: Arc<AtomicBool>,
+    pub is_english: Arc<AtomicBool>,
     pub tooltip: Arc<Mutex<String>>,
     pub pending_mode: Arc<Mutex<Option<String>>>,
 }
 
 impl TrayController {
-    pub fn new(start_visible: bool) -> Self {
+    pub fn new(start_visible: bool, is_en: bool) -> Self {
         Self {
             want_quit: Arc::new(AtomicBool::new(false)),
             window_visible: Arc::new(AtomicBool::new(start_visible)),
-            tooltip: Arc::new(Mutex::new("Chrultrabook Tools (Rust)".into())),
+            is_english: Arc::new(AtomicBool::new(is_en)),
+            tooltip: Arc::new(Mutex::new("Chrultrabook Tools".into())),
             pending_mode: Arc::new(Mutex::new(None)),
         }
+    }
+
+    pub fn set_english(&self, en: bool) {
+        self.is_english.store(en, Ordering::Relaxed);
     }
 
     pub fn set_tooltip(&self, text: &str) {
@@ -67,7 +43,7 @@ impl TrayController {
 
 #[cfg(windows)]
 pub mod platform {
-    use super::{generate_fan_icon_rgba, TrayController, APP_WINDOW_TITLE};
+    use super::{TrayController, APP_WINDOW_TITLE, ICON_32_RGBA};
     use crosec_fan::ipc::{ipc_call, read_token, IpcRequest};
     use eframe::egui;
     use std::ffi::c_void;
@@ -83,12 +59,20 @@ pub mod platform {
 
     const WM_USER: u32 = 0x0400;
     const WM_TRAY: u32 = WM_USER + 1;
+    const WM_SETICON: u32 = 0x0080;
     const WM_TIMER: u32 = 0x0113;
     const WM_COMMAND: u32 = 0x0111;
     const WM_DESTROY: u32 = 0x0002;
     const WM_LBUTTONUP: u32 = 0x0202;
     const WM_LBUTTONDBLCLK: u32 = 0x0203;
     const WM_RBUTTONUP: u32 = 0x0205;
+
+    const ICON_SMALL: usize = 0;
+    const ICON_BIG: usize = 1;
+    const IMAGE_ICON: u32 = 1;
+    const LR_DEFAULTCOLOR: u32 = 0x0000;
+    const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
+    const DWMWA_CAPTION_COLOR: u32 = 35;
 
     const NIM_ADD: u32 = 0x0000_0000;
     const NIM_MODIFY: u32 = 0x0000_0001;
@@ -162,6 +146,7 @@ pub mod platform {
             x: i32, y: i32, w: i32, h: i32, parent: HWnd, menu: HMenu, inst: HInstance, param: *mut c_void,
         ) -> HWnd;
         fn DefWindowProcW(hwnd: HWnd, msg: u32, wparam: usize, lparam: isize) -> isize;
+        fn SendMessageW(hwnd: HWnd, msg: u32, wparam: usize, lparam: isize) -> isize;
         fn GetMessageW(msg: *mut Msg, hwnd: HWnd, min: u32, max: u32) -> i32;
         fn TranslateMessage(msg: *const Msg) -> i32;
         fn DispatchMessageW(msg: *const Msg) -> isize;
@@ -176,8 +161,54 @@ pub mod platform {
         fn ShowWindow(hwnd: HWnd, cmd: i32) -> i32;
         fn IsWindowVisible(hwnd: HWnd) -> i32;
         fn SetTimer(hwnd: HWnd, id: usize, elapse: u32, func: *const c_void) -> usize;
+        fn LoadImageW(inst: HInstance, name: *const u16, img_type: u32, cx: i32, cy: i32, flags: u32) -> HIcon;
         fn CreateIcon(inst: HInstance, w: i32, h: i32, planes: u8, bpp: u8, and_bits: *const u8, xor_bits: *const u8) -> HIcon;
         fn DestroyIcon(icon: HIcon) -> i32;
+    }
+
+    #[link(name = "dwmapi")]
+    extern "system" {
+        fn DwmSetWindowAttribute(hwnd: HWnd, attr: u32, pv_attr: *const c_void, cb_attr: u32) -> i32;
+    }
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegGetValueW(
+            hkey: isize,
+            lp_sub_key: *const u16,
+            lp_value: *const u16,
+            dw_flags: u32,
+            pdw_type: *mut u32,
+            pv_data: *mut c_void,
+            pcb_data: *mut u32,
+        ) -> i32;
+    }
+
+    const HKEY_CURRENT_USER: isize = -2147483647isize; // 0x80000001
+    const RRF_RT_REG_DWORD: u32 = 0x0000_0010;
+
+    /// Zero-subprocess Win32 check of Windows AppsUseLightTheme (follows AutoDarkMode in real time!).
+    pub fn query_system_dark_mode() -> bool {
+        let sub = to_w(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
+        let val = to_w("AppsUseLightTheme");
+        let mut data: u32 = 0;
+        let mut sz: u32 = size_of::<u32>() as u32;
+        let rc = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                sub.as_ptr(),
+                val.as_ptr(),
+                RRF_RT_REG_DWORD,
+                std::ptr::null_mut(),
+                &mut data as *mut u32 as *mut c_void,
+                &mut sz,
+            )
+        };
+        if rc == 0 {
+            data == 0 // 0 = Dark, 1 = Light
+        } else {
+            true
+        }
     }
 
     #[link(name = "kernel32")]
@@ -194,33 +225,65 @@ pub mod platform {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
-    fn create_win32_tray_icon() -> HIcon {
-        let rgba = generate_fan_icon_rgba();
-        let mut xor_bgra = vec![0u8; 32 * 32 * 4];
-        let mut and_mask = vec![0u8; 32 * 4]; // 1 bit per pixel, 32 pixels = 4 bytes/row
-        for y in 0..32usize {
-            for x in 0..32usize {
-                let s = (y * 32 + x) * 4;
-                // Win32 CreateIcon XOR mask is top-down BGRA
-                xor_bgra[s] = rgba[s + 2];
-                xor_bgra[s + 1] = rgba[s + 1];
-                xor_bgra[s + 2] = rgba[s];
-                xor_bgra[s + 3] = rgba[s + 3];
-                if rgba[s + 3] < 128 {
-                    and_mask[y * 4 + (x / 8)] |= 0x80 >> (x % 8);
+    fn load_embedded_icon(size: i32) -> HIcon {
+        unsafe {
+            let inst = GetModuleHandleW(std::ptr::null());
+            let h = LoadImageW(inst, 1usize as *const u16, IMAGE_ICON, size, size, LR_DEFAULTCOLOR);
+            if !h.is_null() {
+                return h;
+            }
+            let mut xor_bgra = vec![0u8; 32 * 32 * 4];
+            let mut and_mask = vec![0u8; 32 * 4];
+            for y in 0..32usize {
+                for x in 0..32usize {
+                    let s = (y * 32 + x) * 4;
+                    xor_bgra[s] = ICON_32_RGBA[s + 2];
+                    xor_bgra[s + 1] = ICON_32_RGBA[s + 1];
+                    xor_bgra[s + 2] = ICON_32_RGBA[s];
+                    xor_bgra[s + 3] = ICON_32_RGBA[s + 3];
+                    if ICON_32_RGBA[s + 3] < 128 {
+                        and_mask[y * 4 + (x / 8)] |= 0x80 >> (x % 8);
+                    }
                 }
             }
+            CreateIcon(inst, 32, 32, 1, 32, and_mask.as_ptr(), xor_bgra.as_ptr())
         }
+    }
+
+    /// Windows 11 dynamic Light/Dark titlebar matching canvas + crisp PE resource taskbar/titlebar icons.
+    pub fn apply_win11_window_chrome(is_dark: bool, set_icons: bool) -> bool {
+        let title_w = to_w(APP_WINDOW_TITLE);
         unsafe {
-            CreateIcon(
-                GetModuleHandleW(std::ptr::null()),
-                32,
-                32,
-                1,
-                32,
-                and_mask.as_ptr(),
-                xor_bgra.as_ptr(),
-            )
+            let hwnd = FindWindowW(std::ptr::null(), title_w.as_ptr());
+            if hwnd.is_null() {
+                return false;
+            }
+            let dark: u32 = if is_dark { 1 } else { 0 };
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                &dark as *const u32 as *const c_void,
+                size_of::<u32>() as u32,
+            );
+            // COLORREF is 0x00BBGGRR: Dark #111214 -> 0x00141211 | Light #F7F7F8 -> 0x00F8F7F7
+            let caption_col: u32 = if is_dark { 0x0014_1211 } else { 0x00F8_F7F7 };
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_CAPTION_COLOR,
+                &caption_col as *const u32 as *const c_void,
+                size_of::<u32>() as u32,
+            );
+            if set_icons {
+                let big = load_embedded_icon(48);
+                let small = load_embedded_icon(16);
+                if !big.is_null() {
+                    SendMessageW(hwnd, WM_SETICON, ICON_BIG, big as isize);
+                }
+                if !small.is_null() {
+                    SendMessageW(hwnd, WM_SETICON, ICON_SMALL, small as isize);
+                }
+            }
+            true
         }
     }
 
@@ -303,14 +366,15 @@ pub mod platform {
                         show_app_window(&st.egui_ctx, &st.ctrl);
                     }
                 } else if ev == WM_RBUTTONUP {
+                    let en = st.ctrl.is_english.load(Ordering::Relaxed);
                     unsafe {
                         let menu = CreatePopupMenu();
-                        let s_open = to_w("打开 Chrultrabook Tools");
-                        let s_curve = to_w("风扇模式：自定义曲线 (Curve)");
-                        let s_auto = to_w("风扇模式：EC 自动 (Auto)");
-                        let s_max = to_w("风扇模式：100% 满速 (Max)");
-                        let s_off = to_w("风扇模式：停转 (Off)");
-                        let s_quit = to_w("退出界面（后台服务继续运行）");
+                        let s_open = to_w(if en { "Open Chrultrabook Tools" } else { "打开主窗口" });
+                        let s_curve = to_w(if en { "Fan: Custom Curve" } else { "风扇：自定义曲线" });
+                        let s_auto = to_w(if en { "Fan: EC Auto" } else { "风扇：自动温控" });
+                        let s_max = to_w(if en { "Fan: Max (100%)" } else { "风扇：全速运转" });
+                        let s_off = to_w(if en { "Fan: Off" } else { "风扇：停转静音" });
+                        let s_quit = to_w(if en { "Exit Tray (Keep Service)" } else { "退出托盘界面" });
                         AppendMenuW(menu, MF_STRING, ID_OPEN, s_open.as_ptr());
                         AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
                         AppendMenuW(menu, MF_STRING, ID_MODE_CURVE, s_curve.as_ptr());
@@ -372,7 +436,6 @@ pub mod platform {
                 0
             }
             WM_TIMER => {
-                // While window is hidden in tray, refresh tooltip lazily every 5s via zero-subprocess IPC
                 if !st.ctrl.window_visible.load(Ordering::Relaxed) {
                     let tok = read_token();
                     if let Ok(resp) = ipc_call(IpcRequest::Snapshot { token: tok }) {
@@ -380,8 +443,8 @@ pub mod platform {
                             let rpm = snap.fans.first().and_then(|f| f.rpm).unwrap_or(0);
                             let duty = snap.applied_duty.map(|d| format!("{d}%")).unwrap_or_else(|| "Auto".into());
                             st.ctrl.set_tooltip(&format!(
-                                "Chrultrabook Tools · {:.0}°C · {} RPM ({} {})",
-                                snap.target_temp_c, rpm, snap.mode, duty
+                                "Chrultrabook Tools · {:.0}°C · {} RPM ({})",
+                                snap.target_temp_c, rpm, duty
                             ));
                         }
                     }
@@ -399,7 +462,7 @@ pub mod platform {
 
     pub fn spawn_tray_thread(ctrl: TrayController, egui_ctx: egui::Context) {
         thread::spawn(move || {
-            let icon = create_win32_tray_icon();
+            let icon = load_embedded_icon(32);
             let _ = TRAY_STATE.set(TrayThreadState { ctrl: ctrl.clone(), egui_ctx, icon });
             let cls = to_w("CrosEcToolsTrayClass");
             let inst = unsafe { GetModuleHandleW(std::ptr::null()) };
@@ -433,7 +496,7 @@ pub mod platform {
                     h_icon: icon,
                     sz_tip: [0u16; 128],
                 };
-                fill_tip(&mut nid.sz_tip, "Chrultrabook Tools (Rust)");
+                fill_tip(&mut nid.sz_tip, "Chrultrabook Tools");
                 Shell_NotifyIconW(NIM_ADD, &mut nid);
                 SetTimer(hwnd, 1, 5000, std::ptr::null());
 
@@ -460,6 +523,8 @@ pub mod platform {
 pub mod platform {
     use super::TrayController;
     use eframe::egui;
+    pub fn query_system_dark_mode() -> bool { true }
+    pub fn apply_win11_window_chrome(_is_dark: bool, _set_icons: bool) -> bool { true }
     pub fn show_app_window(_ctx: &egui::Context, ctrl: &TrayController) {
         ctrl.window_visible.store(true, std::sync::atomic::Ordering::SeqCst);
     }

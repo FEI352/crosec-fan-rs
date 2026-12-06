@@ -12,72 +12,216 @@ use std::process::Command;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tray::{generate_fan_icon_rgba, TrayController, APP_WINDOW_TITLE};
+use tray::{app_icon_rgba_128, TrayController, APP_WINDOW_TITLE, ICON_128_RGBA};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lang {
+    Zh,
+    En,
+}
+
+impl Lang {
+    fn from_str(s: &str) -> Self {
+        if s.eq_ignore_ascii_case("en") { Lang::En } else { Lang::Zh }
+    }
+    fn code(self) -> &'static str {
+        match self { Lang::Zh => "zh", Lang::En => "en" }
+    }
+    fn t<'a>(self, zh: &'a str, en: &'a str) -> &'a str {
+        match self { Lang::Zh => zh, Lang::En => en }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ThemeMode {
+    System,
+    Light,
+    Dark,
+}
+
+impl ThemeMode {
+    fn from_str(s: &str) -> Self {
+        match s.to_ascii_lowercase().as_str() {
+            "light" => ThemeMode::Light,
+            "dark" => ThemeMode::Dark,
+            _ => ThemeMode::System,
+        }
+    }
+    fn code(self) -> &'static str {
+        match self {
+            ThemeMode::System => "system",
+            ThemeMode::Light => "light",
+            ThemeMode::Dark => "dark",
+        }
+    }
+    fn is_dark(self, system_dark: bool) -> bool {
+        match self {
+            ThemeMode::System => system_dark,
+            ThemeMode::Light => false,
+            ThemeMode::Dark => true,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Palette {
+    canvas: Color32,
+    sidebar: Color32,
+    card: Color32,
+    subtle: Color32,
+    hover: Color32,
+    border_subtle: Color32,
+    border_strong: Color32,
+    grid_line: Color32,
+    text_primary: Color32,
+    text_secondary: Color32,
+    text_muted: Color32,
+    blue: Color32,
+    green: Color32,
+    amber: Color32,
+    rose: Color32,
+    violet: Color32,
+}
+
+impl Palette {
+    const fn dark() -> Self {
+        Self {
+            canvas: Color32::from_rgb(17, 18, 20),       // #111214
+            sidebar: Color32::from_rgb(22, 23, 27),      // #16171B
+            card: Color32::from_rgb(27, 29, 34),         // #1B1D22
+            subtle: Color32::from_rgb(34, 37, 44),       // #22252C
+            hover: Color32::from_rgb(44, 48, 58),        // #2C303A
+            border_subtle: Color32::from_rgb(40, 43, 52),// #282B34
+            border_strong: Color32::from_rgb(58, 63, 76),// #3A3F4C
+            grid_line: Color32::from_rgb(33, 36, 44),
+            text_primary: Color32::from_rgb(241, 243, 247),
+            text_secondary: Color32::from_rgb(161, 168, 184),
+            text_muted: Color32::from_rgb(113, 120, 136),
+            blue: Color32::from_rgb(76, 141, 246),       // #4C8DF6
+            green: Color32::from_rgb(52, 211, 153),      // #34D399
+            amber: Color32::from_rgb(245, 184, 65),      // #F5B841
+            rose: Color32::from_rgb(244, 114, 130),      // #F47282
+            violet: Color32::from_rgb(167, 139, 250),    // #A78BFA
+        }
+    }
+
+    const fn light() -> Self {
+        Self {
+            canvas: Color32::from_rgb(247, 247, 248),    // #F7F7F8 (Day Planner paper light)
+            sidebar: Color32::from_rgb(241, 242, 245),   // #F1F2F5
+            card: Color32::from_rgb(255, 255, 255),      // #FFFFFF
+            subtle: Color32::from_rgb(244, 244, 246),    // #F4F4F6
+            hover: Color32::from_rgb(232, 234, 239),     // #E8EAEF
+            border_subtle: Color32::from_rgb(228, 228, 232), // #E4E4E8
+            border_strong: Color32::from_rgb(206, 209, 218), // #CED1DA
+            grid_line: Color32::from_rgb(234, 235, 239),
+            text_primary: Color32::from_rgb(24, 24, 27), // #18181B
+            text_secondary: Color32::from_rgb(82, 82, 91), // #52525B
+            text_muted: Color32::from_rgb(113, 113, 122),// #71717A
+            blue: Color32::from_rgb(37, 99, 235),        // #2563EB
+            green: Color32::from_rgb(5, 150, 105),       // #059669
+            amber: Color32::from_rgb(217, 119, 6),       // #D97706
+            rose: Color32::from_rgb(225, 29, 72),        // #E11D48
+            violet: Color32::from_rgb(124, 58, 237),     // #7C3AED
+        }
+    }
+
+    fn lerp(a: &Self, b: &Self, t: f32) -> Self {
+        Self {
+            canvas: lerp_color(a.canvas, b.canvas, t),
+            sidebar: lerp_color(a.sidebar, b.sidebar, t),
+            card: lerp_color(a.card, b.card, t),
+            subtle: lerp_color(a.subtle, b.subtle, t),
+            hover: lerp_color(a.hover, b.hover, t),
+            border_subtle: lerp_color(a.border_subtle, b.border_subtle, t),
+            border_strong: lerp_color(a.border_strong, b.border_strong, t),
+            grid_line: lerp_color(a.grid_line, b.grid_line, t),
+            text_primary: lerp_color(a.text_primary, b.text_primary, t),
+            text_secondary: lerp_color(a.text_secondary, b.text_secondary, t),
+            text_muted: lerp_color(a.text_muted, b.text_muted, t),
+            blue: lerp_color(a.blue, b.blue, t),
+            green: lerp_color(a.green, b.green, t),
+            amber: lerp_color(a.amber, b.amber, t),
+            rose: lerp_color(a.rose, b.rose, t),
+            violet: lerp_color(a.violet, b.violet, t),
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum NavTab {
-    Home,
-    CustomFan,
-    Battery,
-    Diagnostics,
-    Settings,
+    Home = 0,
+    CustomFan = 1,
+    Battery = 2,
+    Diagnostics = 3,
+    Settings = 4,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FanSubTab {
-    Curves,
-    Profiles,
-    Tuning,
+    Curves = 0,
+    Profiles = 1,
+    Tuning = 2,
 }
 
-const DIAG_ITEMS: &[&str] = &[
-    "EC Chip & Version",
-    "Temperature Sensors",
-    "Battery Information",
-    "EC Console Log",
-    "Boot Timestamps",
-    "Coreboot Log",
-    "SPI Flash Info",
-    "EC Protocol Info",
-    "Power Delivery Log",
+const DIAG_ITEMS: &[(&str, &str, &str)] = &[
+    ("EC Chip & Version", "EC 芯片与固件版本", "EC Chip & Firmware"),
+    ("Temperature Sensors", "温度与风扇传感器", "Thermal & Fan Sensors"),
+    ("Battery Information", "电池详细信息", "Battery Details"),
+    ("EC Console Log", "EC 控制台日志", "EC Console Log"),
+    ("Boot Timestamps", "启动耗时记录", "Boot Timestamps"),
+    ("Coreboot Log", "Coreboot 引导日志", "Coreboot Log"),
+    ("SPI Flash Info", "SPI 闪存信息", "SPI Flash Info"),
+    ("EC Protocol Info", "EC 通信协议信息", "EC Protocol Info"),
+    ("Power Delivery Log", "USB-PD 供电日志", "Power Delivery Log"),
 ];
 
-const BG_DARK: Color32 = Color32::from_rgb(15, 19, 28);
-const PANEL_BG: Color32 = Color32::from_rgb(22, 28, 40);
-const CARD_BG: Color32 = Color32::from_rgb(29, 37, 52);
-const BORDER_COL: Color32 = Color32::from_rgb(48, 59, 80);
-const ACCENT: Color32 = Color32::from_rgb(56, 189, 248);
-const ACCENT_GREEN: Color32 = Color32::from_rgb(52, 211, 153);
-const ACCENT_AMBER: Color32 = Color32::from_rgb(251, 191, 36);
-const ACCENT_RED: Color32 = Color32::from_rgb(248, 113, 113);
-const TEXT_MUTED: Color32 = Color32::from_rgb(148, 163, 184);
+const TAB_ANIM_SEC: f32 = 0.24;
+const SUBTAB_ANIM_SEC: f32 = 0.20;
+
+fn ease_out_cubic(t: f32) -> f32 {
+    let c = t.clamp(0.0, 1.0);
+    1.0 - (1.0 - c).powi(3)
+}
+
+fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let mix = |x: u8, y: u8| -> u8 { (x as f32 + (y as f32 - x as f32) * t).round().clamp(0.0, 255.0) as u8 };
+    Color32::from_rgba_unmultiplied(mix(a.r(), b.r()), mix(a.g(), b.g()), mix(a.b(), b.b()), mix(a.a(), b.a()))
+}
 
 struct ChrultrabookApp {
+    lang: Lang,
+    theme_mode: ThemeMode,
+    system_dark: bool,
+    last_applied_dark: Option<bool>,
+    icons_applied: bool,
     tab: NavTab,
+    tab_anim_start: Instant,
+    tab_slide_dir: f32,
     fan_subtab: FanSubTab,
+    subtab_anim_start: Instant,
+    logo_tex: egui::TextureHandle,
     tray: TrayController,
     snap: TelemetrySnapshot,
     cfg: Config,
     cfg_dirty: bool,
     status_banner: String,
+    banner_anim_start: Instant,
     last_poll: Instant,
     temp_history: VecDeque<f32>,
     rpm_history: VecDeque<f32>,
     dragging_point: Option<usize>,
     new_profile_name: String,
-    // Keyboard backlight local slider mirror
     kb_slider: u8,
     kb_synced: bool,
-    // Battery controls
     sustain_lower: i32,
     sustain_upper: i32,
     batt_mode_idx: usize,
     charge_limit_ma: u32,
     batt_synced: bool,
-    // Diagnostics
     diag_idx: usize,
     diag_output: String,
-    // Settings
     minimize_to_tray: bool,
     autostart_enabled: bool,
     ui_scale: f32,
@@ -86,19 +230,47 @@ struct ChrultrabookApp {
 impl ChrultrabookApp {
     fn new(cc: &eframe::CreationContext<'_>, start_minimized: bool) -> Self {
         install_cjk_fonts(&cc.egui_ctx);
-        apply_dark_theme(&cc.egui_ctx);
 
-        let tray = TrayController::new(!start_minimized);
+        let logo_img = egui::ColorImage::from_rgba_unmultiplied([128, 128], ICON_128_RGBA);
+        let logo_tex = cc.egui_ctx.load_texture("app_logo", logo_img, egui::TextureOptions::LINEAR);
+
+        let mut init_cfg = Config::default();
+        let tok = read_token();
+        if let Ok(resp) = ipc_call(IpcRequest::GetConfig { token: tok }) {
+            if let Some(c) = resp.config {
+                init_cfg = c;
+            }
+        } else if let Ok(c) = Config::load_or_create(&Config::default_path()) {
+            init_cfg = c;
+        }
+        let lang = Lang::from_str(&init_cfg.language);
+        let theme_mode = ThemeMode::from_str(&init_cfg.theme);
+        let system_dark = tray::platform::query_system_dark_mode();
+        let init_dark = theme_mode.is_dark(system_dark);
+        let pal = if init_dark { Palette::dark() } else { Palette::light() };
+        apply_fluent_theme(&cc.egui_ctx, &pal, init_dark);
+
+        let tray = TrayController::new(!start_minimized, lang == Lang::En);
         tray::platform::spawn_tray_thread(tray.clone(), cc.egui_ctx.clone());
 
         let mut app = Self {
+            lang,
+            theme_mode,
+            system_dark,
+            last_applied_dark: None,
+            icons_applied: false,
             tab: NavTab::Home,
+            tab_anim_start: Instant::now(),
+            tab_slide_dir: 1.0,
             fan_subtab: FanSubTab::Curves,
+            subtab_anim_start: Instant::now(),
+            logo_tex,
             tray,
             snap: TelemetrySnapshot::default(),
-            cfg: Config::default(),
+            cfg: init_cfg,
             cfg_dirty: false,
             status_banner: String::new(),
+            banner_anim_start: Instant::now(),
             last_poll: Instant::now() - Duration::from_secs(10),
             temp_history: VecDeque::with_capacity(120),
             rpm_history: VecDeque::with_capacity(120),
@@ -112,31 +284,87 @@ impl ChrultrabookApp {
             charge_limit_ma: 3000,
             batt_synced: false,
             diag_idx: 0,
-            diag_output: "点击上方「刷新诊断」按需采集（零后台轮询）".into(),
+            diag_output: String::new(),
             minimize_to_tray: true,
             autostart_enabled: query_autostart_enabled(),
             ui_scale: 1.0,
         };
-        app.fetch_config();
         app.poll_snapshot();
         app
     }
 
-    fn fetch_config(&mut self) {
-        let tok = read_token();
-        if let Ok(resp) = ipc_call(IpcRequest::GetConfig { token: tok }) {
-            if let Some(c) = resp.config {
-                self.cfg = c;
-                self.cfg_dirty = false;
-            }
-        } else if let Ok(c) = Config::load_or_create(&Config::default_path()) {
-            self.cfg = c;
+    fn set_banner(&mut self, msg: impl Into<String>) {
+        self.status_banner = msg.into();
+        self.banner_anim_start = Instant::now();
+    }
+
+    fn set_lang(&mut self, next: Lang) {
+        if self.lang != next {
+            self.lang = next;
+            self.cfg.language = next.code().to_string();
+            self.tray.set_english(next == Lang::En);
+            let msg = next.t("已切换界面语言为简体中文", "Switched language to English").to_string();
+            self.save_config(&msg);
+        }
+    }
+
+    fn set_theme(&mut self, next: ThemeMode) {
+        if self.theme_mode != next {
+            self.theme_mode = next;
+            self.cfg.theme = next.code().to_string();
+            let msg = match (self.lang, next) {
+                (Lang::Zh, ThemeMode::System) => "外观主题已设为跟随系统",
+                (Lang::Zh, ThemeMode::Light) => "已切换为浅色模式",
+                (Lang::Zh, ThemeMode::Dark) => "已切换为深色模式",
+                (Lang::En, ThemeMode::System) => "Theme set to follow system",
+                (Lang::En, ThemeMode::Light) => "Switched to Light mode",
+                (Lang::En, ThemeMode::Dark) => "Switched to Dark mode",
+            };
+            self.save_config(msg);
+        }
+    }
+
+    fn switch_tab(&mut self, next: NavTab) {
+        if self.tab != next {
+            self.tab_slide_dir = if (next as i32) > (self.tab as i32) { 1.0 } else { -1.0 };
+            self.tab = next;
+            self.tab_anim_start = Instant::now();
+        }
+    }
+
+    fn switch_subtab(&mut self, next: FanSubTab) {
+        if self.fan_subtab != next {
+            self.fan_subtab = next;
+            self.subtab_anim_start = Instant::now();
+        }
+    }
+
+    fn profile_display_name(&self, raw: &str) -> String {
+        match (self.lang, raw) {
+            (Lang::Zh, "Balanced") => "均衡".into(),
+            (Lang::Zh, "Silent") => "静音".into(),
+            (Lang::Zh, "Performance") => "性能".into(),
+            _ => raw.to_string(),
+        }
+    }
+
+    fn mode_display(&self, mode: &str) -> &'static str {
+        match (self.lang, mode.to_ascii_lowercase().as_str()) {
+            (Lang::Zh, "auto") => "自动温控",
+            (Lang::Zh, "off") => "停转静音",
+            (Lang::Zh, "max") => "全速运转",
+            (Lang::Zh, "fixed") => "手动定速",
+            (Lang::Zh, _) => "自定义曲线",
+            (Lang::En, "auto") => "Auto",
+            (Lang::En, "off") => "Off",
+            (Lang::En, "max") => "Max",
+            (Lang::En, "fixed") => "Fixed",
+            (Lang::En, _) => "Custom",
         }
     }
 
     fn save_config(&mut self, msg: &str) {
         self.cfg.normalize();
-        // Sync active profile curve back into profiles list
         if let Some(p) = self.cfg.profiles.iter_mut().find(|p| p.name == self.cfg.active_profile) {
             p.curve = self.cfg.curve.clone();
         }
@@ -144,11 +372,11 @@ impl ChrultrabookApp {
         match ipc_call(IpcRequest::SaveConfig { token: tok, config: self.cfg.clone() }) {
             Ok(resp) if resp.ok => {
                 self.cfg_dirty = false;
-                self.status_banner = msg.to_string();
+                self.set_banner(msg);
                 self.poll_snapshot();
             }
-            Ok(resp) => self.status_banner = format!("保存失败：{}", resp.error),
-            Err(e) => self.status_banner = format!("IPC 失败：{e}"),
+            Ok(resp) => self.set_banner(format!("{}: {}", self.lang.t("保存失败", "Save failed"), resp.error)),
+            Err(e) => self.set_banner(format!("{}: {e}", self.lang.t("服务连接失败", "Service error"))),
         }
     }
 
@@ -171,16 +399,22 @@ impl ChrultrabookApp {
                 if let Some(c) = resp.config {
                     self.cfg = c;
                 }
-                self.status_banner = format!("已切换风扇模式 → {}", mode_label(mode));
+                let lbl = self.mode_display(mode);
+                self.set_banner(match self.lang {
+                    Lang::Zh => format!("风扇模式已切换为「{lbl}」"),
+                    Lang::En => format!("Fan mode set to {lbl}"),
+                });
                 self.poll_snapshot();
             }
-            Ok(resp) => self.status_banner = format!("切换失败：{}", resp.error),
-            Err(e) => self.status_banner = format!("服务未连接：{e}"),
+            Ok(resp) => self.set_banner(format!("{}: {}", self.lang.t("切换失败", "Failed"), resp.error)),
+            Err(e) => self.set_banner(format!("{}: {e}", self.lang.t("服务离线", "Service offline"))),
         }
     }
 
     fn poll_snapshot(&mut self) {
         self.last_poll = Instant::now();
+        // Zero-subprocess check of Windows AutoDarkMode state
+        self.system_dark = tray::platform::query_system_dark_mode();
         let tok = read_token();
         match ipc_call(IpcRequest::Snapshot { token: tok }) {
             Ok(resp) if resp.ok => {
@@ -208,489 +442,588 @@ impl ChrultrabookApp {
                         self.cfg.active_profile = snap.active_profile.clone();
                     }
                     let rpm = snap.fans.first().and_then(|f| f.rpm).unwrap_or(0) as f32;
-                    if self.temp_history.len() >= 120 {
-                        self.temp_history.pop_front();
-                    }
-                    if self.rpm_history.len() >= 120 {
-                        self.rpm_history.pop_front();
-                    }
+                    if self.temp_history.len() >= 120 { self.temp_history.pop_front(); }
+                    if self.rpm_history.len() >= 120 { self.rpm_history.pop_front(); }
                     self.temp_history.push_back(snap.target_temp_c);
                     self.rpm_history.push_back(rpm);
-                    let duty_txt = snap.applied_duty.map(|d| format!("{d}%")).unwrap_or_else(|| "Auto".into());
+                    let duty_txt = snap.applied_duty.map(|d| format!("{d}%")).unwrap_or_else(|| self.lang.t("自动", "Auto").into());
                     self.tray.set_tooltip(&format!(
-                        "Chrultrabook Tools · {:.0}°C · {:.0} RPM ({} {})",
-                        snap.target_temp_c, rpm, snap.mode, duty_txt
+                        "Chrultrabook Tools · {:.0}°C · {:.0} RPM · {}",
+                        snap.target_temp_c, rpm, duty_txt
                     ));
                     self.snap = snap;
                 }
             }
             Ok(resp) => {
                 self.snap.connected = false;
-                self.status_banner = format!("服务返回异常：{}", resp.error);
+                self.set_banner(resp.error);
             }
             Err(e) => {
                 self.snap.connected = false;
                 if self.status_banner.is_empty() {
-                    self.status_banner = format!("CrosEcFan 后台服务未连接：{e}");
+                    self.set_banner(format!("{}: {e}", self.lang.t("后台服务未连接", "Background service offline")));
                 }
             }
         }
     }
 
-    fn render_sidebar(&mut self, ui: &mut egui::Ui) {
+    fn render_sidebar(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let l = self.lang;
         ui.add_space(10.0);
         ui.horizontal(|ui| {
-            ui.add_space(8.0);
-            ui.label(RichText::new("Chrultrabook").size(18.0).strong().color(ACCENT));
+            ui.add_space(6.0);
+            ui.add(egui::Image::new(&self.logo_tex).fit_to_exact_size(Vec2::splat(30.0)).corner_radius(CornerRadius::same(7)));
+            ui.add_space(6.0);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 1.0;
+                ui.label(RichText::new("Chrultrabook").size(14.5).strong().color(p.text_primary));
+                ui.label(RichText::new(l.t("硬件控制中心", "Control Center")).size(11.0).color(p.text_muted));
+            });
         });
-        ui.horizontal(|ui| {
-            ui.add_space(8.0);
-            ui.label(RichText::new("Tools · Rust Native").size(11.5).color(TEXT_MUTED));
-        });
-        ui.add_space(12.0);
-        ui.separator();
-        ui.add_space(8.0);
+        ui.add_space(14.0);
 
         let nav_items = [
-            (NavTab::Home, "主页总览 · Home"),
-            (NavTab::CustomFan, "风扇曲线 · Custom Fan"),
-            (NavTab::Battery, "电池控制 · Battery"),
-            (NavTab::Diagnostics, "硬件诊断 · Diagnostics"),
-            (NavTab::Settings, "系统设置 · Settings"),
+            (NavTab::Home, l.t("主页概览", "Home")),
+            (NavTab::CustomFan, l.t("风扇曲线", "Fan Curves")),
+            (NavTab::Battery, l.t("电池管理", "Battery")),
+            (NavTab::Diagnostics, l.t("硬件诊断", "Diagnostics")),
+            (NavTab::Settings, l.t("偏好设置", "Settings")),
         ];
 
-        for (t, label) in nav_items {
-            let active = self.tab == t;
-            let fill = if active { Color32::from_rgba_unmultiplied(56, 189, 248, 34) } else { Color32::TRANSPARENT };
-            let text_col = if active { ACCENT } else { Color32::from_rgb(218, 226, 238) };
-            let btn = egui::Button::new(RichText::new(label).size(13.5).color(text_col))
-                .fill(fill)
-                .stroke(if active { Stroke::new(1.0_f32, ACCENT) } else { Stroke::NONE })
-                .corner_radius(CornerRadius::same(8))
-                .min_size(Vec2::new(178.0, 36.0));
-            if ui.add(btn).clicked() {
-                self.tab = t;
+        let item_h = 36.0_f32;
+        let gap = 4.0_f32;
+        let stride = item_h + gap;
+        let start_pos = ui.cursor().min;
+        let nav_w = ui.available_width();
+
+        let target_idx = self.tab as usize as f32;
+        let anim_idx = ui.ctx().animate_value_with_time(egui::Id::new("sidebar_active_pill"), target_idx, 0.22);
+        let pill_rect = Rect::from_min_size(
+            Pos2::new(start_pos.x, start_pos.y + anim_idx * stride),
+            Vec2::new(nav_w, item_h),
+        );
+        ui.painter().rect_filled(pill_rect, CornerRadius::same(8), p.card);
+        ui.painter().rect_stroke(pill_rect, CornerRadius::same(8), Stroke::new(1.0_f32, p.border_strong), egui::StrokeKind::Inside);
+        let bar_rect = Rect::from_min_size(
+            Pos2::new(pill_rect.left() + 3.0, pill_rect.top() + 9.0),
+            Vec2::new(3.0, item_h - 18.0),
+        );
+        ui.painter().rect_filled(bar_rect, CornerRadius::same(2), p.blue);
+
+        let mut next_tab = None;
+        for (i, (t, label)) in nav_items.iter().enumerate() {
+            let rect = Rect::from_min_size(
+                Pos2::new(start_pos.x, start_pos.y + i as f32 * stride),
+                Vec2::new(nav_w, item_h),
+            );
+            let resp = ui.allocate_rect(rect, Sense::click());
+            let active = self.tab == *t;
+            let hover_t = ui.ctx().animate_bool_with_time(egui::Id::new(("nav_hover", i)), resp.hovered() && !active, 0.14);
+            if hover_t > 0.01 {
+                let hc = lerp_color(Color32::TRANSPARENT, p.hover, hover_t * 0.7);
+                ui.painter().rect_filled(rect, CornerRadius::same(8), hc);
             }
-            ui.add_space(4.0);
+            let text_col = if active || resp.hovered() { p.text_primary } else { p.text_secondary };
+            ui.painter().text(
+                Pos2::new(rect.left() + 16.0, rect.center().y),
+                egui::Align2::LEFT_CENTER,
+                *label,
+                egui::FontId::proportional(13.5),
+                text_col,
+            );
+            if resp.clicked() {
+                next_tab = Some(*t);
+            }
+        }
+        if let Some(nt) = next_tab {
+            self.switch_tab(nt);
         }
 
+        // Bottom sidebar: Service status + 3-way Theme pill (System/Light/Dark) + 2-way Language pill (中文/English)
         ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-            ui.add_space(10.0);
-            let (dot_col, txt) = if self.snap.connected {
-                (ACCENT_GREEN, "CrosEcFan 服务在线")
+            ui.add_space(6.0);
+            let (dot_col, status_txt) = if self.snap.connected {
+                (p.green, l.t("后台服务运行中", "Service Online"))
             } else {
-                (ACCENT_RED, "CrosEcFan 服务离线")
+                (p.rose, l.t("后台服务未连接", "Service Offline"))
             };
             ui.horizontal(|ui| {
                 ui.add_space(6.0);
-                ui.label(RichText::new("●").color(dot_col).size(12.0));
-                ui.label(RichText::new(txt).size(11.5).color(TEXT_MUTED));
+                ui.label(RichText::new("●").color(dot_col).size(10.0));
+                ui.label(RichText::new(status_txt).size(11.5).color(p.text_muted));
             });
             if !self.snap.chip.name.is_empty() {
                 ui.horizontal(|ui| {
                     ui.add_space(6.0);
-                    ui.label(RichText::new(format!("EC: {}", self.snap.chip.name)).size(11.0).color(TEXT_MUTED));
+                    ui.label(RichText::new(format!("EC · {}", self.snap.chip.name)).size(11.0).color(p.text_muted));
                 });
             }
+            ui.add_space(8.0);
+
+            // Language 2-way pill
+            egui::Frame::new()
+                .fill(p.canvas)
+                .stroke(Stroke::new(1.0_f32, p.border_subtle))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(egui::Margin::same(3))
+                .show(ui, |ui| {
+                    ui.columns(2, |cols| {
+                        if segmented_btn(&mut cols[0], p, "中文", self.lang == Lang::Zh).clicked() { self.set_lang(Lang::Zh); }
+                        if segmented_btn(&mut cols[1], p, "English", self.lang == Lang::En).clicked() { self.set_lang(Lang::En); }
+                    });
+                });
+            ui.add_space(6.0);
+
+            // Theme 3-way pill (System / Light / Dark)
+            egui::Frame::new()
+                .fill(p.canvas)
+                .stroke(Stroke::new(1.0_f32, p.border_subtle))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(egui::Margin::same(3))
+                .show(ui, |ui| {
+                    ui.columns(3, |cols| {
+                        if segmented_btn(&mut cols[0], p, l.t("自动", "Auto"), self.theme_mode == ThemeMode::System).clicked() {
+                            self.set_theme(ThemeMode::System);
+                        }
+                        if segmented_btn(&mut cols[1], p, l.t("浅色", "Light"), self.theme_mode == ThemeMode::Light).clicked() {
+                            self.set_theme(ThemeMode::Light);
+                        }
+                        if segmented_btn(&mut cols[2], p, l.t("深色", "Dark"), self.theme_mode == ThemeMode::Dark).clicked() {
+                            self.set_theme(ThemeMode::Dark);
+                        }
+                    });
+                });
+            ui.add_space(4.0);
         });
     }
 
-    fn render_home(&mut self, ui: &mut egui::Ui) {
+    fn render_home(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let l = self.lang;
         ui.horizontal(|ui| {
-            ui.heading(RichText::new("系统实时总览").size(20.0).strong());
+            ui.label(RichText::new(l.t("系统概览", "Overview")).size(21.0).strong().color(p.text_primary));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("立即刷新").clicked() {
+                if subtle_button(ui, p, l.t("刷新", "Refresh")).clicked() {
                     self.poll_snapshot();
                 }
             });
         });
-        ui.add_space(8.0);
+        ui.add_space(12.0);
 
-        // Top 4 live telemetry cards (matches upstream Mode / CPU / Fan / Duty)
         ui.columns(4, |cols| {
             let mode_str = if self.snap.mode == "curve" {
-                format!("曲线 ({})", self.snap.active_profile)
+                self.profile_display_name(&self.snap.active_profile)
             } else {
-                mode_label(&self.snap.mode).to_string()
+                self.mode_display(&self.snap.mode).to_string()
             };
-            metric_card(&mut cols[0], "当前模式 Mode", &mode_str, ACCENT);
-            let temp_col = if self.snap.target_temp_c >= 75.0 {
-                ACCENT_RED
-            } else if self.snap.target_temp_c >= 58.0 {
-                ACCENT_AMBER
-            } else {
-                ACCENT_GREEN
-            };
-            metric_card(&mut cols[1], "核心温度 SOC", &format!("{:.0} °C", self.snap.target_temp_c), temp_col);
+            metric_card(&mut cols[0], p, l.t("当前模式", "Active Mode"), &mode_str, p.blue);
+
+            let temp_col = if self.snap.target_temp_c >= 75.0 { p.rose }
+                else if self.snap.target_temp_c >= 58.0 { p.amber }
+                else { p.green };
+            metric_card(&mut cols[1], p, l.t("核心温度", "Core Temp"), &format!("{:.0} °C", self.snap.target_temp_c), temp_col);
+
             let fan_txt = if self.snap.fans.is_empty() {
-                "N/A".into()
+                "—".into()
             } else if self.snap.fans.len() == 1 {
                 format!("{} RPM", self.snap.fans[0].rpm.unwrap_or(0))
             } else {
-                format!(
-                    "{} / {}",
-                    self.snap.fans[0].rpm.unwrap_or(0),
-                    self.snap.fans[1].rpm.unwrap_or(0)
-                )
+                format!("{} / {}", self.snap.fans[0].rpm.unwrap_or(0), self.snap.fans[1].rpm.unwrap_or(0))
             };
-            metric_card(&mut cols[2], "双风扇转速 RPM", &fan_txt, ACCENT);
+            metric_card(&mut cols[2], p, l.t("风扇转速", "Fan Speed"), &fan_txt, p.text_primary);
+
             let duty_txt = match self.snap.applied_duty {
                 Some(d) => format!("{d} %"),
-                None => "EC Auto".into(),
+                None => l.t("自动", "Auto").to_string(),
             };
-            metric_card(&mut cols[3], "输出占空比 PWM", &duty_txt, Color32::from_rgb(192, 132, 252));
+            metric_card(&mut cols[3], p, l.t("目标占空比", "Target Duty"), &duty_txt, p.violet);
         });
 
         ui.add_space(12.0);
 
-        // 4 Upstream Fan Mode Buttons: Auto / Off / Max / Custom Curve
-        card_frame(ui, |ui| {
-            ui.label(RichText::new("风扇模式切换 (Fan Controls)").size(14.5).strong());
-            ui.add_space(6.0);
+        full_card(ui, p, |ui| {
+            ui.label(RichText::new(l.t("风扇运行模式", "Fan Mode")).size(14.0).strong().color(p.text_primary));
+            ui.add_space(8.0);
             ui.columns(4, |cols| {
                 let modes = [
-                    ("auto", "Auto · EC 自动", ACCENT_GREEN),
-                    ("off", "Off · 停转静音", TEXT_MUTED),
-                    ("max", "Max · 100% 满速", ACCENT_RED),
-                    ("curve", "Custom · 自定义曲线", ACCENT),
+                    ("auto", l.t("自动温控", "Auto"), p.green),
+                    ("off", l.t("停转静音", "Off"), p.text_secondary),
+                    ("max", l.t("全速运转", "Max"), p.rose),
+                    ("curve", l.t("自定义曲线", "Custom"), p.blue),
                 ];
                 for (i, (m, label, col)) in modes.iter().enumerate() {
                     let selected = self.cfg.mode.eq_ignore_ascii_case(m);
-                    let fill = if selected {
-                        Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 52)
-                    } else {
-                        PANEL_BG
-                    };
-                    let btn = egui::Button::new(RichText::new(*label).size(13.5).strong().color(if selected { *col } else { Color32::WHITE }))
+                    let anim = cols[i].ctx().animate_bool_with_time(egui::Id::new(("mode_btn", *m)), selected, 0.18);
+                    let tint = Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 34);
+                    let fill = lerp_color(p.subtle, tint, anim);
+                    let stroke_col = lerp_color(p.border_subtle, *col, anim);
+                    let txt_col = lerp_color(p.text_secondary, p.text_primary, anim);
+                    let btn = egui::Button::new(RichText::new(*label).size(13.5).strong().color(txt_col))
                         .fill(fill)
-                        .stroke(Stroke::new(if selected { 1.6_f32 } else { 1.0_f32 }, if selected { *col } else { BORDER_COL }))
+                        .stroke(Stroke::new(1.0_f32 + 0.6_f32 * anim, stroke_col))
                         .corner_radius(CornerRadius::same(8))
-                        .min_size(Vec2::new(cols[i].available_width(), 44.0));
+                        .min_size(Vec2::new(cols[i].available_width(), 42.0));
                     if cols[i].add(btn).clicked() {
                         self.set_mode(m, None, None);
                     }
                 }
             });
 
-            ui.add_space(10.0);
+            ui.add_space(12.0);
             ui.horizontal(|ui| {
-                ui.label(RichText::new("快速切换曲线方案：").color(TEXT_MUTED));
+                ui.label(RichText::new(l.t("曲线方案", "Profile")).size(13.0).color(p.text_secondary));
                 let cur_prof = self.cfg.active_profile.clone();
+                let cur_disp = self.profile_display_name(&cur_prof);
                 let mut picked_prof: Option<String> = None;
                 egui::ComboBox::from_id_salt("home_profile_combo")
-                    .selected_text(&cur_prof)
+                    .selected_text(&cur_disp)
+                    .width(120.0)
                     .show_ui(ui, |ui| {
-                        for p in &self.cfg.profiles {
-                            if ui.selectable_label(p.name == cur_prof, &p.name).clicked() {
-                                picked_prof = Some(p.name.clone());
+                        for pr in &self.cfg.profiles {
+                            let disp = self.profile_display_name(&pr.name);
+                            if ui.selectable_label(pr.name == cur_prof, &disp).clicked() {
+                                picked_prof = Some(pr.name.clone());
                             }
                         }
                     });
-                if let Some(p) = picked_prof {
-                    self.set_mode("curve", None, Some(p));
+                if let Some(pr) = picked_prof {
+                    self.set_mode("curve", None, Some(pr));
                 }
 
-                ui.add_space(18.0);
-                ui.label(RichText::new("定速直调 (Fixed)：").color(TEXT_MUTED));
+                ui.add_space(20.0);
+                ui.label(RichText::new(l.t("手动定速", "Manual Duty")).size(13.0).color(p.text_secondary));
                 let mut fixed = self.cfg.fixed_duty;
                 let sl = ui.add(egui::Slider::new(&mut fixed, 0..=100).suffix("%"));
                 if sl.changed() {
                     self.cfg.fixed_duty = fixed;
                 }
-                if sl.drag_stopped() || ui.button("应用定速").clicked() {
+                if sl.drag_stopped() || subtle_button(ui, p, l.t("应用", "Apply")).clicked() {
                     self.set_mode("fixed", Some(self.cfg.fixed_duty), None);
                 }
             });
         });
 
-        ui.add_space(10.0);
+        ui.add_space(12.0);
 
-        // Keyboard Backlight section (replicates KeyboardSectionComponent)
-        card_frame(ui, |ui| {
+        full_card(ui, p, |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("键盘背光亮度 (Keyboard Brightness)").size(14.5).strong());
+                ui.label(RichText::new(l.t("键盘背光亮度", "Keyboard Brightness")).size(14.0).strong().color(p.text_primary));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(RichText::new(format!("{} %", self.kb_slider)).size(14.5).strong().color(ACCENT));
+                    ui.label(RichText::new(format!("{}%", self.kb_slider)).size(14.0).strong().color(p.blue));
                 });
             });
-            ui.add_space(4.0);
+            ui.add_space(6.0);
             ui.horizontal(|ui| {
-                let sl = ui.add_sized(
-                    [ui.available_width() - 90.0, 22.0],
-                    egui::Slider::new(&mut self.kb_slider, 0..=100).step_by(10.0).show_value(false),
-                );
-                let apply_kb = sl.drag_stopped() || (sl.changed() && !sl.dragged()) || ui.button("设置背光").clicked();
+                let w = (ui.available_width() - 78.0).max(120.0);
+                let sl = ui.add_sized([w, 22.0], egui::Slider::new(&mut self.kb_slider, 0..=100).step_by(10.0).show_value(false));
+                let apply_kb = sl.drag_stopped() || (sl.changed() && !sl.dragged()) || subtle_button(ui, p, l.t("应用", "Apply")).clicked();
                 if apply_kb {
                     let tok = read_token();
                     match ipc_call(IpcRequest::SetKbLight { token: tok, percent: self.kb_slider }) {
-                        Ok(r) if r.ok => self.status_banner = format!("键盘背光已设为 {}%", self.kb_slider),
-                        Ok(r) => self.status_banner = format!("键盘背光设置失败：{}", r.error),
-                        Err(e) => self.status_banner = format!("IPC 错误：{e}"),
+                        Ok(r) if r.ok => self.set_banner(match l {
+                            Lang::Zh => format!("键盘背光已调整至 {}%", self.kb_slider),
+                            Lang::En => format!("Keyboard brightness set to {}%", self.kb_slider),
+                        }),
+                        Ok(r) => self.set_banner(r.error),
+                        Err(e) => self.set_banner(e),
                     }
                 }
             });
         });
 
-        ui.add_space(10.0);
+        ui.add_space(12.0);
 
-        // Live Temperature & RPM Graphs + All Sensors Grid
         ui.columns(2, |cols| {
-            card_frame(&mut cols[0], |ui| {
-                ui.label(RichText::new("实时温度曲线 (SOC °C)").size(13.5).strong());
-                ui.add_space(4.0);
-                draw_sparkline(ui, &self.temp_history, 25.0, 95.0, ACCENT_AMBER, "°C");
+            full_card(&mut cols[0], p, |ui| {
+                ui.label(RichText::new(l.t("核心温度走势", "Temperature History")).size(13.0).strong().color(p.text_secondary));
+                ui.add_space(6.0);
+                draw_sparkline(ui, p, &self.temp_history, 25.0, 95.0, p.amber, "°C");
             });
-            card_frame(&mut cols[1], |ui| {
-                ui.label(RichText::new("实时风扇转速 (Fan 0 RPM)").size(13.5).strong());
-                ui.add_space(4.0);
-                draw_sparkline(ui, &self.rpm_history, 0.0, 6500.0, ACCENT, "RPM");
+            full_card(&mut cols[1], p, |ui| {
+                ui.label(RichText::new(l.t("风扇转速走势", "Fan Speed History")).size(13.0).strong().color(p.text_secondary));
+                ui.add_space(6.0);
+                draw_sparkline(ui, p, &self.rpm_history, 0.0, 6500.0, p.blue, "RPM");
             });
         });
 
-        ui.add_space(10.0);
-        card_frame(ui, |ui| {
-            ui.label(RichText::new("全部 EC 传感器实时读数").size(13.5).strong());
+        ui.add_space(12.0);
+
+        full_card(ui, p, |ui| {
+            ui.label(RichText::new(l.t("传感器读数", "Thermal Sensors")).size(13.5).strong().color(p.text_primary));
+            ui.add_space(8.0);
+            let n = self.snap.sensors.len().max(1);
+            ui.columns(n, |cols| {
+                for (i, s) in self.snap.sensors.iter().enumerate() {
+                    egui::Frame::new()
+                        .fill(p.subtle)
+                        .stroke(Stroke::new(1.0_f32, p.border_subtle))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(egui::Margin::symmetric(12, 8))
+                        .show(&mut cols[i], |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(RichText::new(&s.name).size(11.5).color(p.text_muted));
+                            ui.add_space(2.0);
+                            ui.label(RichText::new(format!("{} °C", s.temp_c)).size(16.0).strong().color(p.text_primary));
+                        });
+                }
+            });
+        });
+    }
+
+    fn render_custom_fan(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let l = self.lang;
+        let mut next_sub = None;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(l.t("风扇曲线", "Fan Curves")).size(21.0).strong().color(p.text_primary));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                egui::Frame::new()
+                    .fill(p.card)
+                    .stroke(Stroke::new(1.0_f32, p.border_subtle))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(egui::Margin::same(3))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            for (sub, lbl) in [
+                                (FanSubTab::Curves, l.t("曲线编辑", "Curve")),
+                                (FanSubTab::Profiles, l.t("预设方案", "Profiles")),
+                                (FanSubTab::Tuning, l.t("高级参数", "Tuning")),
+                            ] {
+                                if segmented_btn(ui, p, lbl, self.fan_subtab == sub).clicked() {
+                                    next_sub = Some(sub);
+                                }
+                            }
+                        });
+                    });
+            });
+        });
+        if let Some(ns) = next_sub {
+            self.switch_subtab(ns);
+        }
+        ui.add_space(12.0);
+
+        let sub_t = (self.subtab_anim_start.elapsed().as_secs_f32() / SUBTAB_ANIM_SEC).clamp(0.0, 1.0);
+        let sub_ease = ease_out_cubic(sub_t);
+        if sub_t < 1.0 {
+            ui.ctx().request_repaint();
+        }
+
+        ui.scope(|ui| {
+            ui.multiply_opacity(sub_ease);
+            let slide = (1.0 - sub_ease) * 10.0;
+            if slide > 0.2 { ui.add_space(slide); }
+            match self.fan_subtab {
+                FanSubTab::Curves => self.render_fan_curves_subtab(ui, p),
+                FanSubTab::Profiles => self.render_fan_profiles_subtab(ui, p),
+                FanSubTab::Tuning => self.render_fan_tuning_subtab(ui, p),
+            }
+        });
+    }
+
+    fn render_fan_curves_subtab(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let l = self.lang;
+        full_card(ui, p, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(l.t("当前方案", "Profile")).color(p.text_secondary));
+                let cur = self.cfg.active_profile.clone();
+                let cur_disp = self.profile_display_name(&cur);
+                let mut switch_to = None;
+                egui::ComboBox::from_id_salt("curve_prof_sel")
+                    .selected_text(&cur_disp)
+                    .width(120.0)
+                    .show_ui(ui, |ui| {
+                        for pr in &self.cfg.profiles {
+                            let disp = self.profile_display_name(&pr.name);
+                            if ui.selectable_label(pr.name == cur, &disp).clicked() {
+                                switch_to = Some(pr.name.clone());
+                            }
+                        }
+                    });
+                if let Some(name) = switch_to {
+                    self.cfg.select_profile(&name);
+                    self.cfg_dirty = true;
+                }
+                ui.add_space(6.0);
+                if subtle_button(ui, p, l.t("＋ 添加节点", "+ Add Point")).clicked() {
+                    let next_t = self.cfg.curve.last().map(|pt| (pt.temp_c + 5.0).min(95.0)).unwrap_or(50.0);
+                    let next_d = self.cfg.interpolate_duty(next_t);
+                    self.cfg.curve.push(CurvePoint { temp_c: next_t, duty: next_d });
+                    self.cfg.curve.sort_by(|a, b| a.temp_c.total_cmp(&b.temp_c));
+                    self.cfg_dirty = true;
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if primary_button(ui, p, l.t("保存并启用", "Save & Apply")).clicked() {
+                        self.cfg.mode = "curve".into();
+                        let msg = l.t("风扇曲线已保存并生效", "Fan curve saved and applied").to_string();
+                        self.save_config(&msg);
+                    }
+                    if subtle_button(ui, p, l.t("仅保存", "Save")).clicked() {
+                        let msg = l.t("风扇曲线已保存", "Fan curve saved").to_string();
+                        self.save_config(&msg);
+                    }
+                });
+            });
+            ui.add_space(8.0);
+            ui.label(RichText::new(l.t("拖动控制点即可调整温度与转速，红点为当前实时状态", "Drag points to adjust curve; red dot shows current operating point")).size(12.0).color(p.text_muted));
+            ui.add_space(8.0);
+            self.draw_interactive_curve_canvas(ui, p);
+        });
+
+        ui.add_space(12.0);
+        full_card(ui, p, |ui| {
+            ui.label(RichText::new(l.t("节点数值微调", "Curve Points")).size(14.0).strong().color(p.text_primary));
+            ui.add_space(8.0);
+            let mut remove_idx: Option<usize> = None;
+            egui::Grid::new("curve_pts_grid").striped(true).spacing([20.0, 6.0]).show(ui, |ui| {
+                ui.label(RichText::new("#").color(p.text_muted));
+                ui.label(RichText::new(l.t("温度", "Temperature")).color(p.text_muted));
+                ui.label(RichText::new(l.t("占空比", "Duty")).color(p.text_muted));
+                ui.label("");
+                ui.end_row();
+                let len = self.cfg.curve.len();
+                for (i, pt) in self.cfg.curve.iter_mut().enumerate() {
+                    ui.label(RichText::new(format!("{}", i + 1)).color(p.text_secondary));
+                    if ui.add(egui::DragValue::new(&mut pt.temp_c).range(25.0..=95.0).speed(0.5).suffix(" °C")).changed() { self.cfg_dirty = true; }
+                    if ui.add(egui::DragValue::new(&mut pt.duty).range(0..=100).speed(1).suffix(" %")).changed() { self.cfg_dirty = true; }
+                    if len > 2 && subtle_button(ui, p, l.t("移除", "Remove")).clicked() { remove_idx = Some(i); }
+                    ui.end_row();
+                }
+            });
+            if let Some(idx) = remove_idx {
+                self.cfg.curve.remove(idx);
+                self.cfg_dirty = true;
+            }
+        });
+    }
+
+    fn render_fan_profiles_subtab(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let l = self.lang;
+        full_card(ui, p, |ui| {
+            ui.label(RichText::new(l.t("已保存的温控方案", "Saved Profiles")).size(14.0).strong().color(p.text_primary));
+            ui.add_space(10.0);
+            let mut action: Option<(&str, String)> = None;
+            let profiles_snapshot = self.cfg.profiles.clone();
+            for prof in &profiles_snapshot {
+                let is_active = prof.name == self.cfg.active_profile;
+                let disp = self.profile_display_name(&prof.name);
+                egui::Frame::new()
+                    .fill(p.subtle)
+                    .stroke(Stroke::new(1.0_f32, if is_active { p.blue } else { p.border_subtle }))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(egui::Margin::symmetric(14, 10))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(&disp).size(14.0).strong().color(p.text_primary));
+                            ui.label(RichText::new(match l {
+                                Lang::Zh => format!("{} 个节点", prof.curve.len()),
+                                Lang::En => format!("{} points", prof.curve.len()),
+                            }).size(12.0).color(p.text_muted));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if profiles_snapshot.len() > 1 && subtle_button(ui, p, l.t("删除", "Delete")).clicked() {
+                                    action = Some(("delete", prof.name.clone()));
+                                }
+                                if primary_button(ui, p, l.t("启用", "Apply")).clicked() {
+                                    action = Some(("apply", prof.name.clone()));
+                                }
+                            });
+                        });
+                    });
+                ui.add_space(6.0);
+            }
+            if let Some((act, name)) = action {
+                match act {
+                    "apply" => self.set_mode("curve", None, Some(name)),
+                    "delete" => {
+                        self.cfg.profiles.retain(|pr| pr.name != name);
+                        if self.cfg.active_profile == name {
+                            let first = self.cfg.profiles[0].name.clone();
+                            self.cfg.select_profile(&first);
+                        }
+                        let msg = match l {
+                            Lang::Zh => format!("已删除方案「{name}」"),
+                            Lang::En => format!("Deleted profile {name}"),
+                        };
+                        self.save_config(&msg);
+                    }
+                    _ => {}
+                }
+            }
+
+            ui.add_space(12.0);
+            ui.separator();
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(l.t("基于当前曲线新建方案", "Save current curve as")).color(p.text_secondary));
+                ui.add(egui::TextEdit::singleline(&mut self.new_profile_name).desired_width(180.0).hint_text(l.t("输入方案名称", "Profile name")));
+                if primary_button(ui, p, l.t("创建", "Create")).clicked() {
+                    let n = self.new_profile_name.trim().to_string();
+                    if !n.is_empty() && !self.cfg.profiles.iter().any(|pr| pr.name == n) {
+                        self.cfg.profiles.push(FanProfile { name: n.clone(), curve: self.cfg.curve.clone() });
+                        self.cfg.active_profile = n.clone();
+                        self.new_profile_name.clear();
+                        let msg = match l {
+                            Lang::Zh => format!("已创建方案「{n}」"),
+                            Lang::En => format!("Created profile {n}"),
+                        };
+                        self.save_config(&msg);
+                    }
+                }
+            });
+        });
+    }
+
+    fn render_fan_tuning_subtab(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let l = self.lang;
+        full_card(ui, p, |ui| {
+            ui.label(RichText::new(l.t("温控传感器与平滑策略", "Thermal Sensors & Smoothing")).size(14.0).strong().color(p.text_primary));
+            ui.add_space(8.0);
+            ui.label(RichText::new(l.t("勾选参与温控计算的传感器（全不选则自动取最高温）", "Select sensors to track (empty uses highest valid sensor)")).size(12.0).color(p.text_muted));
             ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
-                for s in &self.snap.sensors {
-                    egui::Frame::new()
-                        .fill(PANEL_BG)
-                        .stroke(Stroke::new(1.0_f32, BORDER_COL))
-                        .corner_radius(CornerRadius::same(6))
-                        .inner_margin(egui::Margin::symmetric(12, 6))
-                        .show(ui, |ui| {
-                            ui.label(RichText::new(&s.name).size(11.5).color(TEXT_MUTED));
-                            ui.label(RichText::new(format!("{} °C", s.temp_c)).size(15.0).strong().color(Color32::WHITE));
-                        });
-                }
-            });
-        });
-    }
-
-    fn render_custom_fan(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.heading(RichText::new("自定义风扇曲线 · Custom Fan Curves").size(20.0).strong());
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                for (sub, lbl) in [
-                    (FanSubTab::Tuning, "参数与传感器"),
-                    (FanSubTab::Profiles, "方案管理 Profiles"),
-                    (FanSubTab::Curves, "曲线画布 Curves"),
-                ] {
-                    if ui.selectable_label(self.fan_subtab == sub, RichText::new(lbl).size(13.5)).clicked() {
-                        self.fan_subtab = sub;
+                let names: Vec<String> = if self.snap.sensors.is_empty() {
+                    vec!["SOC".into(), "DDR".into(), "Charger".into(), "Regulator".into()]
+                } else {
+                    self.snap.sensors.iter().map(|s| s.name.clone()).collect()
+                };
+                for name in names {
+                    let mut checked = self.cfg.sensors.iter().any(|s| s.eq_ignore_ascii_case(&name));
+                    if ui.checkbox(&mut checked, &name).changed() {
+                        if checked { self.cfg.sensors.push(name); }
+                        else { self.cfg.sensors.retain(|s| !s.eq_ignore_ascii_case(&name)); }
+                        self.cfg_dirty = true;
                     }
                 }
             });
+
+            ui.add_space(12.0);
+            egui::Grid::new("tuning_grid").spacing([24.0, 10.0]).show(ui, |ui| {
+                ui.label(RichText::new(l.t("降温迟滞带宽", "Hysteresis Band")).color(p.text_secondary));
+                if ui.add(egui::Slider::new(&mut self.cfg.hysteresis_c, 0.0..=10.0).suffix(" °C")).changed() { self.cfg_dirty = true; }
+                ui.end_row();
+                ui.label(RichText::new(l.t("单步降速上限", "Max Step-Down")).color(p.text_secondary));
+                if ui.add(egui::Slider::new(&mut self.cfg.max_step_down, 1..=25).suffix(" %")).changed() { self.cfg_dirty = true; }
+                ui.end_row();
+                ui.label(RichText::new(l.t("高温紧急全速阈值", "Emergency 100% Temp")).color(p.text_secondary));
+                if ui.add(egui::Slider::new(&mut self.cfg.emergency_temp_c, 75.0..=98.0).suffix(" °C")).changed() { self.cfg_dirty = true; }
+                ui.end_row();
+                ui.label(RichText::new(l.t("后台采样周期", "Poll Interval")).color(p.text_secondary));
+                if ui.add(egui::Slider::new(&mut self.cfg.poll_interval_ms, 500..=5000).suffix(" ms")).changed() { self.cfg_dirty = true; }
+                ui.end_row();
+            });
+
+            ui.add_space(14.0);
+            if primary_button(ui, p, l.t("保存参数", "Save Tuning")).clicked() {
+                let msg = l.t("高级温控参数已更新并热生效", "Tuning parameters saved and applied").to_string();
+                self.save_config(&msg);
+            }
         });
-        ui.add_space(8.0);
-
-        match self.fan_subtab {
-            FanSubTab::Curves => {
-                // Toolbar matching upstream FanCurvesComponent: profile selector + Save + Save and Apply
-                ui.horizontal(|ui| {
-                    ui.label("当前方案：");
-                    let cur = self.cfg.active_profile.clone();
-                    let mut switch_to = None;
-                    egui::ComboBox::from_id_salt("curve_prof_sel")
-                        .selected_text(&cur)
-                        .show_ui(ui, |ui| {
-                            for p in &self.cfg.profiles {
-                                if ui.selectable_label(p.name == cur, &p.name).clicked() {
-                                    switch_to = Some(p.name.clone());
-                                }
-                            }
-                        });
-                    if let Some(name) = switch_to {
-                        self.cfg.select_profile(&name);
-                        self.cfg_dirty = true;
-                    }
-                    ui.add_space(10.0);
-                    if ui.button("＋ 新增节点").clicked() {
-                        let next_t = self.cfg.curve.last().map(|p| (p.temp_c + 5.0).min(95.0)).unwrap_or(50.0);
-                        let next_d = self.cfg.interpolate_duty(next_t);
-                        self.cfg.curve.push(CurvePoint { temp_c: next_t, duty: next_d });
-                        self.cfg.curve.sort_by(|a, b| a.temp_c.total_cmp(&b.temp_c));
-                        self.cfg_dirty = true;
-                    }
-                    if ui.button("保存 Save").clicked() {
-                        self.save_config("风扇曲线已保存");
-                    }
-                    let apply_btn = egui::Button::new(RichText::new("保存并立即启用 (Save & Apply)").color(Color32::BLACK).strong())
-                        .fill(ACCENT)
-                        .corner_radius(CornerRadius::same(6));
-                    if ui.add(apply_btn).clicked() {
-                        self.cfg.mode = "curve".into();
-                        self.save_config("风扇曲线已保存并切换生效");
-                    }
-                });
-
-                ui.add_space(8.0);
-                card_frame(ui, |ui| {
-                    ui.label(RichText::new("鼠标左键直接拖拽蓝色控制点调整温度与占空比 · 红点为当前实时工况").size(12.0).color(TEXT_MUTED));
-                    ui.add_space(6.0);
-                    self.draw_interactive_curve_canvas(ui);
-                });
-
-                ui.add_space(8.0);
-                card_frame(ui, |ui| {
-                    ui.label(RichText::new("曲线节点精确微调").size(13.5).strong());
-                    ui.add_space(4.0);
-                    let mut remove_idx: Option<usize> = None;
-                    egui::Grid::new("curve_pts_grid").striped(true).spacing([14.0, 5.0]).show(ui, |ui| {
-                        ui.label(RichText::new("#").color(TEXT_MUTED));
-                        ui.label(RichText::new("温度 (°C)").color(TEXT_MUTED));
-                        ui.label(RichText::new("占空比 (%)").color(TEXT_MUTED));
-                        ui.label("");
-                        ui.end_row();
-                        let len = self.cfg.curve.len();
-                        for (i, pt) in self.cfg.curve.iter_mut().enumerate() {
-                            ui.label(format!("{}", i + 1));
-                            if ui.add(egui::DragValue::new(&mut pt.temp_c).range(25.0..=95.0).speed(0.5).suffix(" °C")).changed() {
-                                self.cfg_dirty = true;
-                            }
-                            if ui.add(egui::DragValue::new(&mut pt.duty).range(0..=100).speed(1).suffix(" %")).changed() {
-                                self.cfg_dirty = true;
-                            }
-                            if len > 2 && ui.small_button("删除").clicked() {
-                                remove_idx = Some(i);
-                            }
-                            ui.end_row();
-                        }
-                    });
-                    if let Some(idx) = remove_idx {
-                        self.cfg.curve.remove(idx);
-                        self.cfg_dirty = true;
-                    }
-                });
-            }
-            FanSubTab::Profiles => {
-                card_frame(ui, |ui| {
-                    ui.label(RichText::new("风扇配置文件列表 (Fan Profiles)").size(14.5).strong());
-                    ui.add_space(8.0);
-                    let mut action: Option<(&str, String)> = None;
-                    for prof in &self.cfg.profiles {
-                        let is_active = prof.name == self.cfg.active_profile;
-                        egui::Frame::new()
-                            .fill(if is_active { Color32::from_rgba_unmultiplied(56, 189, 248, 25) } else { PANEL_BG })
-                            .stroke(Stroke::new(1.0_f32, if is_active { ACCENT } else { BORDER_COL }))
-                            .corner_radius(CornerRadius::same(8))
-                            .inner_margin(egui::Margin::symmetric(12, 8))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.label(RichText::new(&prof.name).size(14.5).strong());
-                                    ui.label(RichText::new(format!("({} 个控制点)", prof.curve.len())).color(TEXT_MUTED));
-                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                        if self.cfg.profiles.len() > 1 && ui.button("删除").clicked() {
-                                            action = Some(("delete", prof.name.clone()));
-                                        }
-                                        if ui.button("启用此方案").clicked() {
-                                            action = Some(("apply", prof.name.clone()));
-                                        }
-                                    });
-                                });
-                            });
-                        ui.add_space(6.0);
-                    }
-                    if let Some((act, name)) = action {
-                        match act {
-                            "apply" => self.set_mode("curve", None, Some(name)),
-                            "delete" => {
-                                self.cfg.profiles.retain(|p| p.name != name);
-                                if self.cfg.active_profile == name {
-                                    let first = self.cfg.profiles[0].name.clone();
-                                    self.cfg.select_profile(&first);
-                                }
-                                self.save_config(&format!("已删除方案 {name}"));
-                            }
-                            _ => {}
-                        }
-                    }
-
-                    ui.add_space(10.0);
-                    ui.horizontal(|ui| {
-                        ui.label("基于当前曲线新建方案：");
-                        ui.text_edit_singleline(&mut self.new_profile_name);
-                        if ui.button("创建并保存").clicked() {
-                            let n = self.new_profile_name.trim().to_string();
-                            if !n.is_empty() && !self.cfg.profiles.iter().any(|p| p.name == n) {
-                                self.cfg.profiles.push(FanProfile {
-                                    name: n.clone(),
-                                    curve: self.cfg.curve.clone(),
-                                });
-                                self.cfg.active_profile = n.clone();
-                                self.new_profile_name.clear();
-                                self.save_config(&format!("已创建方案 {n}"));
-                            }
-                        }
-                    });
-                });
-            }
-            FanSubTab::Tuning => {
-                card_frame(ui, |ui| {
-                    ui.label(RichText::new("温控跟踪传感器与平滑保护参数").size(14.5).strong());
-                    ui.add_space(8.0);
-                    ui.label(RichText::new("参与风扇温控计算的传感器（全不选则取所有传感器最高温）：").color(TEXT_MUTED));
-                    ui.horizontal_wrapped(|ui| {
-                        let names: Vec<String> = if self.snap.sensors.is_empty() {
-                            vec!["SOC".into(), "DDR".into(), "Charger".into(), "Regulator".into()]
-                        } else {
-                            self.snap.sensors.iter().map(|s| s.name.clone()).collect()
-                        };
-                        for name in names {
-                            let mut checked = self.cfg.sensors.iter().any(|s| s.eq_ignore_ascii_case(&name));
-                            if ui.checkbox(&mut checked, &name).changed() {
-                                if checked {
-                                    self.cfg.sensors.push(name);
-                                } else {
-                                    self.cfg.sensors.retain(|s| !s.eq_ignore_ascii_case(&name));
-                                }
-                                self.cfg_dirty = true;
-                            }
-                        }
-                    });
-
-                    ui.add_space(10.0);
-                    egui::Grid::new("tuning_grid").spacing([18.0, 8.0]).show(ui, |ui| {
-                        ui.label("降温迟滞带宽 (Hysteresis)");
-                        if ui.add(egui::Slider::new(&mut self.cfg.hysteresis_c, 0.0..=10.0).suffix(" °C")).changed() {
-                            self.cfg_dirty = true;
-                        }
-                        ui.end_row();
-
-                        ui.label("单步降速上限 (防风扇拉锯)");
-                        if ui.add(egui::Slider::new(&mut self.cfg.max_step_down, 1..=25).suffix(" %/tick")).changed() {
-                            self.cfg_dirty = true;
-                        }
-                        ui.end_row();
-
-                        ui.label("紧急满转温度 (100% 强制保护)");
-                        if ui.add(egui::Slider::new(&mut self.cfg.emergency_temp_c, 75.0..=98.0).suffix(" °C")).changed() {
-                            self.cfg_dirty = true;
-                        }
-                        ui.end_row();
-
-                        ui.label("后台 IOCTL 轮询周期 (0 子进程)");
-                        if ui.add(egui::Slider::new(&mut self.cfg.poll_interval_ms, 500..=5000).suffix(" ms")).changed() {
-                            self.cfg_dirty = true;
-                        }
-                        ui.end_row();
-                    });
-
-                    ui.add_space(10.0);
-                    if ui.button("保存参数并立即生效").clicked() {
-                        self.save_config("温控参数已热更新生效");
-                    }
-                });
-            }
-        }
     }
 
-    fn draw_interactive_curve_canvas(&mut self, ui: &mut egui::Ui) {
+    fn draw_interactive_curve_canvas(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let desired_size = Vec2::new(ui.available_width(), 240.0);
         let (rect, response) = ui.allocate_exact_size(desired_size, Sense::click_and_drag());
         let painter = ui.painter_at(rect);
 
-        let pad_l = 42.0;
+        let pad_l = 44.0;
         let pad_r = 16.0;
         let pad_t = 14.0;
         let pad_b = 26.0;
@@ -699,51 +1032,46 @@ impl ChrultrabookApp {
             Pos2::new(rect.right() - pad_r, rect.bottom() - pad_b),
         );
 
-        painter.rect_filled(rect, CornerRadius::same(8), PANEL_BG);
-        painter.rect_stroke(plot, CornerRadius::ZERO, Stroke::new(1.0_f32, BORDER_COL), egui::StrokeKind::Outside);
+        painter.rect_filled(rect, CornerRadius::same(8), p.canvas);
+        painter.rect_stroke(plot, CornerRadius::ZERO, Stroke::new(1.0_f32, p.border_subtle), egui::StrokeKind::Outside);
 
-        let t_min = 25.0f32;
-        let t_max = 95.0f32;
+        let t_min = 25.0_f32;
+        let t_max = 95.0_f32;
         let to_pos = |t: f32, d: f32| -> Pos2 {
             let x = plot.left() + ((t - t_min) / (t_max - t_min)).clamp(0.0, 1.0) * plot.width();
             let y = plot.bottom() - (d / 100.0).clamp(0.0, 1.0) * plot.height();
             Pos2::new(x, y)
         };
-        let from_pos = |p: Pos2| -> (f32, u8) {
-            let t = t_min + ((p.x - plot.left()) / plot.width()).clamp(0.0, 1.0) * (t_max - t_min);
-            let d = (1.0 - ((p.y - plot.top()) / plot.height()).clamp(0.0, 1.0)) * 100.0;
+        let from_pos = |pos: Pos2| -> (f32, u8) {
+            let t = t_min + ((pos.x - plot.left()) / plot.width()).clamp(0.0, 1.0) * (t_max - t_min);
+            let d = (1.0 - ((pos.y - plot.top()) / plot.height()).clamp(0.0, 1.0)) * 100.0;
             ((t * 2.0).round() / 2.0, d.round().clamp(0.0, 100.0) as u8)
         };
 
-        // Grid lines
         for d in [0, 25, 50, 75, 100] {
             let y = to_pos(t_min, d as f32).y;
-            painter.line_segment([Pos2::new(plot.left(), y), Pos2::new(plot.right(), y)], Stroke::new(0.6_f32, Color32::from_rgb(38, 47, 65)));
-            painter.text(Pos2::new(rect.left() + 6.0, y), egui::Align2::LEFT_CENTER, format!("{d}%"), egui::FontId::proportional(11.0), TEXT_MUTED);
+            painter.line_segment([Pos2::new(plot.left(), y), Pos2::new(plot.right(), y)], Stroke::new(0.7_f32, p.grid_line));
+            painter.text(Pos2::new(rect.left() + 8.0, y), egui::Align2::LEFT_CENTER, format!("{d}%"), egui::FontId::proportional(11.0), p.text_muted);
         }
         for t in [30, 40, 50, 60, 70, 80, 90] {
             let x = to_pos(t as f32, 0.0).x;
-            painter.line_segment([Pos2::new(x, plot.top()), Pos2::new(x, plot.bottom())], Stroke::new(0.6_f32, Color32::from_rgb(38, 47, 65)));
-            painter.text(Pos2::new(x, rect.bottom() - 10.0), egui::Align2::CENTER_CENTER, format!("{t}°C"), egui::FontId::proportional(11.0), TEXT_MUTED);
+            painter.line_segment([Pos2::new(x, plot.top()), Pos2::new(x, plot.bottom())], Stroke::new(0.7_f32, p.grid_line));
+            painter.text(Pos2::new(x, rect.bottom() - 10.0), egui::Align2::CENTER_CENTER, format!("{t}°C"), egui::FontId::proportional(11.0), p.text_muted);
         }
 
-        // Curve polyline
         if self.cfg.curve.len() >= 2 {
-            let pts: Vec<Pos2> = self.cfg.curve.iter().map(|p| to_pos(p.temp_c, p.duty as f32)).collect();
+            let pts: Vec<Pos2> = self.cfg.curve.iter().map(|pt| to_pos(pt.temp_c, pt.duty as f32)).collect();
             for pair in pts.windows(2) {
-                painter.line_segment([pair[0], pair[1]], Stroke::new(2.4_f32, ACCENT));
+                painter.line_segment([pair[0], pair[1]], Stroke::new(2.4_f32, p.blue));
             }
         }
 
-        // Mouse drag interaction
         if response.drag_started() {
             if let Some(pos) = response.interact_pointer_pos() {
                 let mut best: Option<(usize, f32)> = None;
                 for (i, pt) in self.cfg.curve.iter().enumerate() {
                     let dist = to_pos(pt.temp_c, pt.duty as f32).distance(pos);
-                    if dist < 18.0 && best.map_or(true, |b| dist < b.1) {
-                        best = Some((i, dist));
-                    }
+                    if dist < 18.0 && best.map_or(true, |b| dist < b.1) { best = Some((i, dist)); }
                 }
                 self.dragging_point = best.map(|b| b.0);
             }
@@ -764,216 +1092,308 @@ impl ChrultrabookApp {
             self.dragging_point = None;
         }
 
-        // Draw control handles
+        let hover_pos = response.hover_pos();
         for (i, pt) in self.cfg.curve.iter().enumerate() {
-            let p = to_pos(pt.temp_c, pt.duty as f32);
+            let pos = to_pos(pt.temp_c, pt.duty as f32);
             let active = self.dragging_point == Some(i);
-            painter.circle_filled(p, if active { 7.0 } else { 5.5 }, if active { Color32::WHITE } else { ACCENT });
-            painter.circle_stroke(p, if active { 7.0 } else { 5.5 }, Stroke::new(1.5_f32, BG_DARK));
-            if active {
+            let hovered = hover_pos.map_or(false, |hp| hp.distance(pos) < 16.0);
+            let glow = ui.ctx().animate_bool_with_time(egui::Id::new(("curve_pt_glow", i)), active || hovered, 0.14);
+            if glow > 0.02 {
+                painter.circle_filled(pos, 5.5 + 6.5 * glow, Color32::from_rgba_unmultiplied(p.blue.r(), p.blue.g(), p.blue.b(), (52.0 * glow) as u8));
+            }
+            let rad = 5.5 + 1.8 * glow;
+            painter.circle_filled(pos, rad, if active { p.card } else { p.blue });
+            painter.circle_stroke(pos, rad, Stroke::new(1.5_f32, if active { p.blue } else { p.canvas }));
+            if active || hovered {
                 painter.text(
-                    Pos2::new(p.x, p.y - 16.0),
+                    Pos2::new(pos.x, pos.y - 17.0),
                     egui::Align2::CENTER_CENTER,
-                    format!("{:.0}°C → {}%", pt.temp_c, pt.duty),
+                    format!("{:.0}°C · {}%", pt.temp_c, pt.duty),
                     egui::FontId::proportional(11.5),
-                    Color32::WHITE,
+                    p.text_primary,
                 );
             }
         }
 
-        // Live operating point indicator
         if self.snap.target_temp_c > 0.0 {
             let live_d = self.snap.applied_duty.unwrap_or_else(|| self.cfg.interpolate_duty(self.snap.target_temp_c)) as f32;
-            let lp = to_pos(self.snap.target_temp_c, live_d);
-            painter.line_segment([Pos2::new(lp.x, plot.top()), Pos2::new(lp.x, plot.bottom())], Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(248, 113, 113, 90)));
-            painter.circle_filled(lp, 5.0, ACCENT_RED);
-            painter.circle_stroke(lp, 8.0, Stroke::new(1.5_f32, Color32::from_rgba_unmultiplied(248, 113, 113, 140)));
+            let smooth_t = ui.ctx().animate_value_with_time(egui::Id::new("live_temp_dot"), self.snap.target_temp_c, 0.35);
+            let smooth_d = ui.ctx().animate_value_with_time(egui::Id::new("live_duty_dot"), live_d, 0.35);
+            let lp = to_pos(smooth_t, smooth_d);
+            painter.line_segment([Pos2::new(lp.x, plot.top()), Pos2::new(lp.x, plot.bottom())], Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(p.rose.r(), p.rose.g(), p.rose.b(), 85)));
+            painter.circle_filled(lp, 5.0, p.rose);
+            painter.circle_stroke(lp, 8.5, Stroke::new(1.5_f32, Color32::from_rgba_unmultiplied(p.rose.r(), p.rose.g(), p.rose.b(), 140)));
         }
     }
 
-    fn render_battery(&mut self, ui: &mut egui::Ui) {
-        ui.heading(RichText::new("电池状态与充电保护 · Battery Controls").size(20.0).strong());
-        ui.add_space(8.0);
+    fn render_battery(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let l = self.lang;
+        ui.label(RichText::new(l.t("电池管理", "Battery")).size(21.0).strong().color(p.text_primary));
+        ui.add_space(12.0);
 
         if let Some(b) = self.snap.battery.clone() {
             ui.columns(4, |cols| {
-                metric_card(&mut cols[0], "当前电量", &format!("{:.1}%", b.charge_pct), ACCENT_GREEN);
-                metric_card(&mut cols[1], "电池健康度", &format!("{:.1}%", b.health_pct), ACCENT);
-                metric_card(&mut cols[2], "实时功率", &format!("{:+.2} W", b.power_w), ACCENT_AMBER);
-                metric_card(&mut cols[3], "循环次数", &format!("{} 次", b.cycle_count), Color32::WHITE);
+                metric_card(&mut cols[0], p, l.t("当前电量", "Charge"), &format!("{:.1}%", b.charge_pct), p.green);
+                metric_card(&mut cols[1], p, l.t("电池健康度", "Health"), &format!("{:.1}%", b.health_pct), p.blue);
+                metric_card(&mut cols[2], p, l.t("实时功率", "Power"), &format!("{:+.2} W", b.power_w), p.amber);
+                let cyc = match l {
+                    Lang::Zh => format!("{} 次", b.cycle_count),
+                    Lang::En => format!("{}", b.cycle_count),
+                };
+                metric_card(&mut cols[3], p, l.t("循环次数", "Cycle Count"), &cyc, p.text_primary);
             });
-            ui.add_space(8.0);
-            card_frame(ui, |ui| {
-                let st = if b.charging { "正在充电 (Charging)" } else if b.discharging { "放电中 (Discharging)" } else { "稳态 / 已满 (Idle)" };
-                ui.label(format!(
-                    "型号：{} ({}) · 化学体系：{} · AC 接入：{} · 状态：{}",
-                    b.model, b.manufacturer, b.chemistry, if b.ac_present { "是" } else { "否" }, st
-                ));
-                ui.label(RichText::new(format!(
-                    "容量：{} / {} mAh（设计容量 {} mAh）· 电压：{} mV · 电流：{} mA",
-                    b.remaining_mah, b.last_full_mah, b.design_cap_mah, b.voltage_mv, b.current_ma
-                )).color(TEXT_MUTED));
+            ui.add_space(12.0);
+
+            full_card(ui, p, |ui| {
+                let st = if b.charging { l.t("正在充电", "Charging") }
+                    else if b.discharging { l.t("正在放电", "Discharging") }
+                    else { l.t("已充满 / 待机", "Idle / Full") };
+                let ac = if b.ac_present { l.t("已接入", "Connected") } else { l.t("未接入", "Unplugged") };
+                ui.columns(2, |cols| {
+                    cols[0].label(RichText::new(match l {
+                        Lang::Zh => format!("电池型号：{}（{} · {}）", b.model, b.manufacturer, b.chemistry),
+                        Lang::En => format!("Model: {} ({} · {})", b.model, b.manufacturer, b.chemistry),
+                    }).size(13.0).color(p.text_primary));
+                    cols[0].add_space(4.0);
+                    cols[0].label(RichText::new(match l {
+                        Lang::Zh => format!("容量：{} / {} mAh（设计 {} mAh）", b.remaining_mah, b.last_full_mah, b.design_cap_mah),
+                        Lang::En => format!("Capacity: {} / {} mAh (Design {} mAh)", b.remaining_mah, b.last_full_mah, b.design_cap_mah),
+                    }).size(12.5).color(p.text_secondary));
+
+                    cols[1].label(RichText::new(match l {
+                        Lang::Zh => format!("供电状态：{} · 电源适配器：{}", st, ac),
+                        Lang::En => format!("Status: {} · AC Adapter: {}", st, ac),
+                    }).size(13.0).color(p.text_primary));
+                    cols[1].add_space(4.0);
+                    cols[1].label(RichText::new(match l {
+                        Lang::Zh => format!("实时电压：{} mV · 实时电流：{} mA", b.voltage_mv, b.current_ma),
+                        Lang::En => format!("Voltage: {} mV · Current: {} mA", b.voltage_mv, b.current_ma),
+                    }).size(12.5).color(p.text_secondary));
+                });
             });
         } else {
-            card_frame(ui, |ui| {
-                ui.label(RichText::new("暂未读取到电池数据（请确认 CrosEcFan 服务在线）").color(TEXT_MUTED));
+            full_card(ui, p, |ui| {
+                ui.label(RichText::new(l.t("暂未读取到电池信息，请确认后台服务在线。", "Battery data unavailable. Check CrosEcFan service.")).color(p.text_muted));
             });
         }
 
-        ui.add_space(10.0);
-        card_frame(ui, |ui| {
-            ui.label(RichText::new("电池充电上限养护 (Charge Sustainer)").size(14.5).strong());
-            ui.label(RichText::new(format!(
-                "当前 EC 状态：mode={} · 养护区间={}..{}%",
-                self.snap.charge_control.mode, self.snap.charge_control.lower_soc, self.snap.charge_control.upper_soc
-            )).size(12.0).color(TEXT_MUTED));
-            ui.add_space(6.0);
+        ui.add_space(12.0);
+        full_card(ui, p, |ui| {
             ui.horizontal(|ui| {
-                ui.label("下限 (%)：");
-                ui.add(egui::DragValue::new(&mut self.sustain_lower).range(20..=95));
-                ui.label("上限 (%)：");
-                ui.add(egui::DragValue::new(&mut self.sustain_upper).range(30..=100));
-                if ui.button("应用养护上限").clicked() {
-                    let lo = self.sustain_lower.min(self.sustain_upper - 2).clamp(20, 95) as i8;
-                    let hi = self.sustain_upper.clamp(30, 100) as i8;
-                    let tok = read_token();
-                    match ipc_call(IpcRequest::SetChargeControl { token: tok, mode: "normal".into(), lower: lo, upper: hi }) {
-                        Ok(r) if r.ok => { self.status_banner = format!("已启用电池养护 {lo}% ~ {hi}%"); self.poll_snapshot(); }
-                        Ok(r) => self.status_banner = format!("设置失败：{}", r.error),
-                        Err(e) => self.status_banner = format!("IPC 失败：{e}"),
-                    }
-                }
-                if ui.button("关闭上限（恢复 100%）").clicked() {
-                    let tok = read_token();
-                    match ipc_call(IpcRequest::SetChargeControl { token: tok, mode: "normal".into(), lower: -1, upper: -1 }) {
-                        Ok(r) if r.ok => { self.status_banner = "已关闭电池养护上限，恢复满充".into(); self.poll_snapshot(); }
-                        Ok(r) => self.status_banner = format!("设置失败：{}", r.error),
-                        Err(e) => self.status_banner = format!("IPC 失败：{e}"),
-                    }
-                }
-            });
-
-            ui.add_space(10.0);
-            ui.separator();
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                ui.label("电池工作模式 (Battery Mode)：");
-                let modes = ["normal", "idle", "discharge"];
-                let labels = ["Normal (正常)", "Idle (停充旁路)", "Discharge (强制放电)"];
-                egui::ComboBox::from_id_salt("batt_mode_cb")
-                    .selected_text(labels[self.batt_mode_idx])
-                    .show_ui(ui, |ui| {
-                        for (i, l) in labels.iter().enumerate() {
-                            ui.selectable_value(&mut self.batt_mode_idx, i, *l);
+                ui.label(RichText::new(l.t("充电上限养护", "Charge Sustainer")).size(14.5).strong().color(p.text_primary));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let cur_sustain = if self.snap.charge_control.upper_soc > 0 {
+                        match l {
+                            Lang::Zh => format!("已开启 {}%–{}%", self.snap.charge_control.lower_soc, self.snap.charge_control.upper_soc),
+                            Lang::En => format!("Active {}%–{}%", self.snap.charge_control.lower_soc, self.snap.charge_control.upper_soc),
                         }
-                    });
-                if ui.button("应用模式").clicked() {
-                    let tok = read_token();
-                    let m = modes[self.batt_mode_idx].to_string();
-                    match ipc_call(IpcRequest::SetChargeControl { token: tok, mode: m.clone(), lower: -1, upper: -1 }) {
-                        Ok(r) if r.ok => { self.status_banner = format!("电池模式已切换为 {m}"); self.poll_snapshot(); }
-                        Ok(r) => self.status_banner = format!("设置失败：{}", r.error),
-                        Err(e) => self.status_banner = format!("IPC 失败：{e}"),
-                    }
-                }
+                    } else {
+                        l.t("未限制（充至 100%）", "Unrestricted (100%)").to_string()
+                    };
+                    ui.label(RichText::new(cur_sustain).size(12.0).color(p.text_muted));
+                });
             });
-
-            ui.add_space(8.0);
+            ui.add_space(10.0);
             ui.horizontal(|ui| {
-                ui.label("充电电流限制 (mA)：");
-                ui.add(egui::DragValue::new(&mut self.charge_limit_ma).range(500..=10000).speed(100));
-                if ui.button("应用电流上限").clicked() {
-                    let tok = read_token();
-                    match ipc_call(IpcRequest::SetChargeCurrentLimit { token: tok, ma: self.charge_limit_ma }) {
-                        Ok(r) if r.ok => self.status_banner = format!("充电电流上限已设为 {} mA", self.charge_limit_ma),
-                        Ok(r) => self.status_banner = format!("设置失败：{}", r.error),
-                        Err(e) => self.status_banner = format!("IPC 失败：{e}"),
+                ui.label(RichText::new(l.t("恢复充电下限", "Lower Limit")).color(p.text_secondary));
+                ui.add(egui::DragValue::new(&mut self.sustain_lower).range(20..=95).suffix(" %"));
+                ui.add_space(12.0);
+                ui.label(RichText::new(l.t("停止充电上限", "Upper Limit")).color(p.text_secondary));
+                ui.add(egui::DragValue::new(&mut self.sustain_upper).range(30..=100).suffix(" %"));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if subtle_button(ui, p, l.t("取消限制", "Disable")).clicked() {
+                        let tok = read_token();
+                        match ipc_call(IpcRequest::SetChargeControl { token: tok, mode: "normal".into(), lower: -1, upper: -1 }) {
+                            Ok(r) if r.ok => { self.set_banner(l.t("已恢复满充至 100%", "Charge limit disabled")); self.poll_snapshot(); }
+                            Ok(r) => self.set_banner(r.error),
+                            Err(e) => self.set_banner(e),
+                        }
                     }
-                }
-            });
-        });
-    }
-
-    fn render_diagnostics(&mut self, ui: &mut egui::Ui) {
-        ui.heading(RichText::new("硬件与 EC 诊断 · Diagnostics").size(20.0).strong());
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            egui::ComboBox::from_id_salt("diag_select")
-                .width(240.0)
-                .selected_text(DIAG_ITEMS[self.diag_idx])
-                .show_ui(ui, |ui| {
-                    for (i, item) in DIAG_ITEMS.iter().enumerate() {
-                        ui.selectable_value(&mut self.diag_idx, i, *item);
+                    if primary_button(ui, p, l.t("启用养护", "Apply Limit")).clicked() {
+                        let lo = self.sustain_lower.min(self.sustain_upper - 2).clamp(20, 95) as i8;
+                        let hi = self.sustain_upper.clamp(30, 100) as i8;
+                        let tok = read_token();
+                        match ipc_call(IpcRequest::SetChargeControl { token: tok, mode: "normal".into(), lower: lo, upper: hi }) {
+                            Ok(r) if r.ok => {
+                                self.set_banner(match l {
+                                    Lang::Zh => format!("已开启电池养护：{lo}%–{hi}%"),
+                                    Lang::En => format!("Charge sustainer active: {lo}%–{hi}%"),
+                                });
+                                self.poll_snapshot();
+                            }
+                            Ok(r) => self.set_banner(r.error),
+                            Err(e) => self.set_banner(e),
+                        }
                     }
                 });
-            if ui.button("刷新诊断 (Run)").clicked() {
-                let kind = DIAG_ITEMS[self.diag_idx].to_string();
-                let tok = read_token();
-                match ipc_call(IpcRequest::RunDiag { token: tok, kind: kind.clone() }) {
-                    Ok(r) if r.ok => {
-                        self.diag_output = r.text.unwrap_or_default();
-                        self.status_banner = format!("已采集诊断：{kind}");
+            });
+
+            ui.add_space(12.0);
+            ui.separator();
+            ui.add_space(10.0);
+
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(l.t("工作模式", "Battery Mode")).color(p.text_secondary));
+                let modes = ["normal", "idle", "discharge"];
+                let labels = [l.t("常规模式", "Normal"), l.t("旁路停充", "Idle"), l.t("强制放电", "Discharge")];
+                egui::ComboBox::from_id_salt("batt_mode_cb")
+                    .selected_text(labels[self.batt_mode_idx])
+                    .width(130.0)
+                    .show_ui(ui, |ui| {
+                        for (i, lb) in labels.iter().enumerate() {
+                            ui.selectable_value(&mut self.batt_mode_idx, i, *lb);
+                        }
+                    });
+                if subtle_button(ui, p, l.t("应用模式", "Apply")).clicked() {
+                    let tok = read_token();
+                    let m = modes[self.batt_mode_idx].to_string();
+                    match ipc_call(IpcRequest::SetChargeControl { token: tok, mode: m, lower: -1, upper: -1 }) {
+                        Ok(r) if r.ok => { self.set_banner(l.t("电池工作模式已更新", "Battery mode updated")); self.poll_snapshot(); }
+                        Ok(r) => self.set_banner(r.error),
+                        Err(e) => self.set_banner(e),
                     }
-                    Ok(r) => self.diag_output = format!("Error: {}", r.error),
-                    Err(e) => self.diag_output = format!("IPC Error: {e}"),
                 }
-            }
-            if ui.button("复制输出 (Copy)").clicked() {
-                ui.ctx().copy_text(self.diag_output.clone());
-                self.status_banner = "诊断输出已复制到剪贴板".into();
-            }
-        });
-        ui.add_space(8.0);
-        card_frame(ui, |ui| {
-            egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
-                ui.add(
-                    egui::TextEdit::multiline(&mut self.diag_output)
-                        .font(egui::TextStyle::Monospace)
-                        .desired_width(f32::INFINITY)
-                        .interactive(true),
-                );
+
+                ui.add_space(20.0);
+                ui.label(RichText::new(l.t("充电电流上限", "Current Limit")).color(p.text_secondary));
+                ui.add(egui::DragValue::new(&mut self.charge_limit_ma).range(500..=10000).speed(100).suffix(" mA"));
+                if subtle_button(ui, p, l.t("应用", "Apply")).clicked() {
+                    let tok = read_token();
+                    match ipc_call(IpcRequest::SetChargeCurrentLimit { token: tok, ma: self.charge_limit_ma }) {
+                        Ok(r) if r.ok => self.set_banner(match l {
+                            Lang::Zh => format!("充电电流上限已设为 {} mA", self.charge_limit_ma),
+                            Lang::En => format!("Charge current limit set to {} mA", self.charge_limit_ma),
+                        }),
+                        Ok(r) => self.set_banner(r.error),
+                        Err(e) => self.set_banner(e),
+                    }
+                }
             });
         });
     }
 
-    fn render_settings(&mut self, ui: &mut egui::Ui) {
-        ui.heading(RichText::new("程序与托盘设置 · Settings").size(20.0).strong());
-        ui.add_space(8.0);
-
-        card_frame(ui, |ui| {
-            if ui.checkbox(&mut self.autostart_enabled, "开机自动静默启动到系统托盘（零 UAC 弹窗、零 WebView2）").changed() {
-                match set_autostart_enabled(self.autostart_enabled) {
-                    Ok(()) => self.status_banner = if self.autostart_enabled { "已开启托盘开机自启".into() } else { "已关闭托盘开机自启".into() },
-                    Err(e) => {
-                        self.autostart_enabled = !self.autostart_enabled;
-                        self.status_banner = format!("修改自启失败：{e}");
+    fn render_diagnostics(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let l = self.lang;
+        ui.label(RichText::new(l.t("硬件诊断", "Diagnostics")).size(21.0).strong().color(p.text_primary));
+        ui.add_space(12.0);
+        ui.horizontal(|ui| {
+            let cur_lbl = match l { Lang::Zh => DIAG_ITEMS[self.diag_idx].1, Lang::En => DIAG_ITEMS[self.diag_idx].2 };
+            egui::ComboBox::from_id_salt("diag_select")
+                .width(230.0)
+                .selected_text(cur_lbl)
+                .show_ui(ui, |ui| {
+                    for (i, item) in DIAG_ITEMS.iter().enumerate() {
+                        let txt = match l { Lang::Zh => item.1, Lang::En => item.2 };
+                        ui.selectable_value(&mut self.diag_idx, i, txt);
                     }
+                });
+            if primary_button(ui, p, l.t("采集诊断", "Run Diagnostic")).clicked() {
+                let kind = DIAG_ITEMS[self.diag_idx].0.to_string();
+                let tok = read_token();
+                match ipc_call(IpcRequest::RunDiag { token: tok, kind }) {
+                    Ok(r) if r.ok => {
+                        self.diag_output = r.text.unwrap_or_default();
+                        self.set_banner(l.t("诊断信息采集完成", "Diagnostic snapshot captured"));
+                    }
+                    Ok(r) => self.diag_output = r.error,
+                    Err(e) => self.diag_output = e,
                 }
             }
-            ui.add_space(6.0);
-            ui.checkbox(&mut self.minimize_to_tray, "点击窗口右上角关闭按钮时最小化到系统托盘");
+            if subtle_button(ui, p, l.t("复制结果", "Copy")).clicked() {
+                ui.ctx().copy_text(self.diag_output.clone());
+                self.set_banner(l.t("已复制到剪贴板", "Copied to clipboard"));
+            }
+        });
+        ui.add_space(12.0);
+        full_card(ui, p, |ui| {
+            let placeholder = l.t("选择上方诊断项后点击「采集诊断」，仅按需触发零后台开销。", "Select an item and click Run Diagnostic (on-demand only, zero background polling).");
+            if self.diag_output.is_empty() {
+                ui.label(RichText::new(placeholder).color(p.text_muted));
+            } else {
+                egui::ScrollArea::both().max_height(420.0).auto_shrink([false, false]).show(ui, |ui| {
+                    ui.add(
+                        egui::TextEdit::multiline(&mut self.diag_output)
+                            .font(egui::TextStyle::Monospace)
+                            .desired_width(f32::INFINITY)
+                            .frame(false)
+                            .interactive(true),
+                    );
+                });
+            }
+        });
+    }
+
+    fn render_settings(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let l = self.lang;
+        ui.label(RichText::new(l.t("偏好设置", "Settings")).size(21.0).strong().color(p.text_primary));
+        ui.add_space(12.0);
+
+        full_card(ui, p, |ui| {
+            ui.label(RichText::new(l.t("外观与语言", "Appearance & Language")).size(14.5).strong().color(p.text_primary));
             ui.add_space(10.0);
             ui.horizontal(|ui| {
-                ui.label("界面缩放比例 (Zoom)：");
+                ui.label(RichText::new(l.t("外观主题", "Theme")).color(p.text_secondary));
+                ui.add_space(12.0);
+                if segmented_btn(ui, p, l.t("跟随系统", "System"), self.theme_mode == ThemeMode::System).clicked() { self.set_theme(ThemeMode::System); }
+                if segmented_btn(ui, p, l.t("浅色模式", "Light"), self.theme_mode == ThemeMode::Light).clicked() { self.set_theme(ThemeMode::Light); }
+                if segmented_btn(ui, p, l.t("深色模式", "Dark"), self.theme_mode == ThemeMode::Dark).clicked() { self.set_theme(ThemeMode::Dark); }
+            });
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(l.t("显示语言", "Language")).color(p.text_secondary));
+                ui.add_space(12.0);
+                if segmented_btn(ui, p, "简体中文", self.lang == Lang::Zh).clicked() { self.set_lang(Lang::Zh); }
+                if segmented_btn(ui, p, "English", self.lang == Lang::En).clicked() { self.set_lang(Lang::En); }
+            });
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(l.t("界面缩放", "Interface Scale")).color(p.text_secondary));
+                ui.add_space(12.0);
                 for (scale, lbl) in [(0.9, "90%"), (1.0, "100%"), (1.15, "115%"), (1.25, "125%"), (1.5, "150%")] {
-                    if ui.selectable_label((self.ui_scale - scale).abs() < 0.02, lbl).clicked() {
+                    if segmented_btn(ui, p, lbl, (self.ui_scale - scale).abs() < 0.02).clicked() {
                         self.ui_scale = scale;
                         ui.ctx().set_pixels_per_point(scale);
                     }
                 }
             });
+        });
+
+        ui.add_space(12.0);
+        full_card(ui, p, |ui| {
+            ui.label(RichText::new(l.t("启动与托盘行为", "Startup & Tray")).size(14.5).strong().color(p.text_primary));
             ui.add_space(10.0);
+            if ui.checkbox(&mut self.autostart_enabled, l.t("开机自动静默启动到系统托盘", "Launch minimized to system tray on login")).changed() {
+                match set_autostart_enabled(self.autostart_enabled) {
+                    Ok(()) => self.set_banner(if self.autostart_enabled {
+                        l.t("已开启开机自启", "Startup enabled")
+                    } else {
+                        l.t("已关闭开机自启", "Startup disabled")
+                    }),
+                    Err(e) => {
+                        self.autostart_enabled = !self.autostart_enabled;
+                        self.set_banner(e);
+                    }
+                }
+            }
+            ui.add_space(6.0);
+            ui.checkbox(&mut self.minimize_to_tray, l.t("关闭窗口时隐藏到系统托盘", "Minimize to tray when closing window"));
+
+            ui.add_space(12.0);
             ui.separator();
-            ui.add_space(8.0);
-            ui.label(RichText::new(format!("配置文件路径：{}", Config::default_path().display())).color(TEXT_MUTED));
-            ui.label(RichText::new("架构说明：硬件温控主循环由 SYSTEM 级 Windows 服务 CrosEcFan 独立守护，关闭或退出本 GUI 窗口后风扇曲线依然 24/7 运行。").color(TEXT_MUTED));
-            ui.add_space(8.0);
+            ui.add_space(10.0);
+            ui.label(RichText::new(format!("{}: {}", l.t("配置文件", "Config File"), Config::default_path().display())).size(12.0).color(p.text_muted));
+            ui.add_space(4.0);
+            ui.label(RichText::new(l.t(
+                "风扇温控由独立系统服务 CrosEcFan 全天候接管，退出本窗口不影响散热曲线运行。",
+                "Thermal control runs continuously in the CrosEcFan system service even after exiting this UI.",
+            )).size(12.0).color(p.text_muted));
+            ui.add_space(10.0);
             ui.horizontal(|ui| {
-                if ui.button("打开配置目录").clicked() {
+                if subtle_button(ui, p, l.t("打开配置目录", "Open Config Folder")).clicked() {
                     #[cfg(windows)]
                     let _ = Command::new("explorer.exe").arg(Config::data_dir()).spawn();
                 }
-                if ui.button("立即最小化到托盘").clicked() {
+                if subtle_button(ui, p, l.t("隐藏到托盘", "Minimize to Tray")).clicked() {
                     tray::platform::hide_app_window(ui.ctx(), &self.tray);
                 }
             });
@@ -983,7 +1403,18 @@ impl ChrultrabookApp {
 
 impl eframe::App for ChrultrabookApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // Intercept window close -> minimize to tray unless Quit was chosen in tray menu
+        let want_dark = self.theme_mode.is_dark(self.system_dark);
+        let dark_t = ctx.animate_value_with_time(egui::Id::new("theme_blend"), if want_dark { 1.0 } else { 0.0 }, 0.24);
+        let pal = Palette::lerp(&Palette::light(), &Palette::dark(), dark_t);
+        apply_fluent_theme(ctx, &pal, dark_t >= 0.5);
+
+        if !self.icons_applied || self.last_applied_dark != Some(want_dark) {
+            if tray::platform::apply_win11_window_chrome(want_dark, !self.icons_applied) {
+                self.icons_applied = true;
+                self.last_applied_dark = Some(want_dark);
+            }
+        }
+
         if ctx.input(|i| i.viewport().close_requested()) {
             if self.minimize_to_tray && !self.tray.want_quit.load(Ordering::Relaxed) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -992,14 +1423,12 @@ impl eframe::App for ChrultrabookApp {
             }
         }
 
-        // Sync tray quick-switch mode back to GUI state
         let pending = self.tray.pending_mode.lock().ok().and_then(|mut pm| pm.take());
         if let Some(m) = pending {
             self.cfg.mode = m;
             self.poll_snapshot();
         }
 
-        // Only poll & repaint when window is visible -> 0.0% CPU while minimized to tray!
         let visible = self.tray.window_visible.load(Ordering::Relaxed);
         if visible {
             if self.last_poll.elapsed() >= Duration::from_millis(1500) {
@@ -1009,18 +1438,31 @@ impl eframe::App for ChrultrabookApp {
         }
 
         egui::SidePanel::left("nav_panel")
-            .exact_width(198.0)
-            .frame(egui::Frame::new().fill(PANEL_BG).inner_margin(egui::Margin::same(8)))
-            .show(ctx, |ui| self.render_sidebar(ui));
+            .exact_width(196.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(pal.sidebar)
+                    .stroke(Stroke::new(1.0_f32, pal.border_subtle))
+                    .inner_margin(egui::Margin::same(10)),
+            )
+            .show(ctx, |ui| self.render_sidebar(ui, &pal));
 
         if !self.status_banner.is_empty() {
+            let bt = (self.banner_anim_start.elapsed().as_secs_f32() / 0.18).clamp(0.0, 1.0);
+            if bt < 1.0 { ctx.request_repaint(); }
             egui::TopBottomPanel::bottom("status_bar")
-                .frame(egui::Frame::new().fill(PANEL_BG).inner_margin(egui::Margin::symmetric(12, 6)))
+                .frame(
+                    egui::Frame::new()
+                        .fill(pal.sidebar)
+                        .stroke(Stroke::new(1.0_f32, pal.border_subtle))
+                        .inner_margin(egui::Margin::symmetric(16, 7)),
+                )
                 .show(ctx, |ui| {
+                    ui.multiply_opacity(ease_out_cubic(bt));
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(&self.status_banner).size(12.0).color(ACCENT));
+                        ui.label(RichText::new(&self.status_banner).size(12.0).color(pal.blue));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("×").clicked() {
+                            if ui.add(egui::Button::new(RichText::new("×").color(pal.text_muted)).frame(false)).clicked() {
                                 self.status_banner.clear();
                             }
                         });
@@ -1028,53 +1470,98 @@ impl eframe::App for ChrultrabookApp {
                 });
         }
 
+        let t = (self.tab_anim_start.elapsed().as_secs_f32() / TAB_ANIM_SEC).clamp(0.0, 1.0);
+        let ease = ease_out_cubic(t);
+        if t < 1.0 {
+            ctx.request_repaint();
+        }
+
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(BG_DARK).inner_margin(egui::Margin::same(16)))
+            .frame(egui::Frame::new().fill(pal.canvas).inner_margin(egui::Margin::same(20)))
             .show(ctx, |ui| {
-                egui::ScrollArea::vertical().show(ui, |ui| match self.tab {
-                    NavTab::Home => self.render_home(ui),
-                    NavTab::CustomFan => self.render_custom_fan(ui),
-                    NavTab::Battery => self.render_battery(ui),
-                    NavTab::Diagnostics => self.render_diagnostics(ui),
-                    NavTab::Settings => self.render_settings(ui),
+                ui.scope(|ui| {
+                    ui.multiply_opacity(ease);
+                    let slide_y = (1.0 - ease) * 16.0;
+                    if self.tab_slide_dir > 0.0 && slide_y > 0.2 {
+                        ui.add_space(slide_y);
+                    }
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        let pad_x = (1.0 - ease) * 10.0 * self.tab_slide_dir;
+                        let margin = egui::Margin {
+                            left: pad_x.max(0.0) as i8,
+                            right: (-pad_x).max(0.0) as i8,
+                            top: 0,
+                            bottom: 0,
+                        };
+                        egui::Frame::NONE.inner_margin(margin).show(ui, |ui| match self.tab {
+                            NavTab::Home => self.render_home(ui, &pal),
+                            NavTab::CustomFan => self.render_custom_fan(ui, &pal),
+                            NavTab::Battery => self.render_battery(ui, &pal),
+                            NavTab::Diagnostics => self.render_diagnostics(ui, &pal),
+                            NavTab::Settings => self.render_settings(ui, &pal),
+                        });
+                    });
                 });
             });
     }
 }
 
-fn mode_label(mode: &str) -> &'static str {
-    match mode.to_ascii_lowercase().as_str() {
-        "auto" => "Auto (EC 自动)",
-        "off" => "Off (停转)",
-        "max" => "Max (100% 满速)",
-        "fixed" => "Fixed (定速)",
-        _ => "Custom (自定义曲线)",
-    }
-}
-
-fn card_frame(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
+fn full_card(ui: &mut egui::Ui, p: &Palette, add_contents: impl FnOnce(&mut egui::Ui)) {
     egui::Frame::new()
-        .fill(CARD_BG)
-        .stroke(Stroke::new(1.0_f32, BORDER_COL))
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(egui::Margin::same(12))
-        .show(ui, add_contents);
+        .fill(p.card)
+        .stroke(Stroke::new(1.0_f32, p.border_subtle))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(egui::Margin::same(16))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add_contents(ui);
+        });
 }
 
-fn metric_card(ui: &mut egui::Ui, title: &str, value: &str, color: Color32) {
-    card_frame(ui, |ui| {
-        ui.set_min_width(ui.available_width());
-        ui.label(RichText::new(title).size(11.5).color(TEXT_MUTED));
-        ui.add_space(4.0);
-        ui.label(RichText::new(value).size(19.0).strong().color(color));
+fn metric_card(ui: &mut egui::Ui, p: &Palette, title: &str, value: &str, color: Color32) {
+    full_card(ui, p, |ui| {
+        ui.label(RichText::new(title).size(11.5).color(p.text_muted));
+        ui.add_space(6.0);
+        ui.label(RichText::new(value).size(20.0).strong().color(color));
     });
 }
 
-fn draw_sparkline(ui: &mut egui::Ui, data: &VecDeque<f32>, min_v: f32, max_v: f32, col: Color32, unit: &str) {
+fn primary_button(ui: &mut egui::Ui, p: &Palette, text: &str) -> egui::Response {
+    ui.add(
+        egui::Button::new(RichText::new(text).size(12.5).strong().color(Color32::WHITE))
+            .fill(p.blue)
+            .stroke(Stroke::NONE)
+            .corner_radius(CornerRadius::same(7))
+            .min_size(Vec2::new(64.0, 28.0)),
+    )
+}
+
+fn subtle_button(ui: &mut egui::Ui, p: &Palette, text: &str) -> egui::Response {
+    ui.add(
+        egui::Button::new(RichText::new(text).size(12.5).color(p.text_primary))
+            .fill(p.subtle)
+            .stroke(Stroke::new(1.0_f32, p.border_strong))
+            .corner_radius(CornerRadius::same(7))
+            .min_size(Vec2::new(56.0, 28.0)),
+    )
+}
+
+fn segmented_btn(ui: &mut egui::Ui, p: &Palette, text: &str, active: bool) -> egui::Response {
+    ui.add(
+        egui::Button::new(RichText::new(text).size(11.5).color(if active { p.text_primary } else { p.text_muted }))
+            .fill(if active { p.card } else { Color32::TRANSPARENT })
+            .stroke(if active { Stroke::new(1.0_f32, p.border_strong) } else { Stroke::NONE })
+            .corner_radius(CornerRadius::same(6))
+            .min_size(Vec2::new(ui.available_width().min(76.0).max(46.0), 25.0)),
+    )
+}
+
+fn draw_sparkline(ui: &mut egui::Ui, p: &Palette, data: &VecDeque<f32>, min_v: f32, max_v: f32, col: Color32, unit: &str) {
     let size = Vec2::new(ui.available_width(), 92.0);
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, CornerRadius::same(6), PANEL_BG);
+    painter.rect_filled(rect, CornerRadius::same(8), p.canvas);
+    painter.rect_stroke(rect, CornerRadius::same(8), Stroke::new(1.0_f32, p.border_subtle), egui::StrokeKind::Inside);
 
     if data.len() >= 2 {
         let step_x = rect.width() / (data.len().saturating_sub(1).max(1) as f32);
@@ -1084,7 +1571,7 @@ fn draw_sparkline(ui: &mut egui::Ui, data: &VecDeque<f32>, min_v: f32, max_v: f3
             .map(|(i, v)| {
                 let x = rect.left() + i as f32 * step_x;
                 let norm = ((*v - min_v) / (max_v - min_v)).clamp(0.0, 1.0);
-                let y = rect.bottom() - 6.0 - norm * (rect.height() - 16.0);
+                let y = rect.bottom() - 8.0 - norm * (rect.height() - 18.0);
                 Pos2::new(x, y)
             })
             .collect();
@@ -1094,7 +1581,7 @@ fn draw_sparkline(ui: &mut egui::Ui, data: &VecDeque<f32>, min_v: f32, max_v: f3
     }
     if let Some(last) = data.back() {
         painter.text(
-            Pos2::new(rect.right() - 8.0, rect.top() + 10.0),
+            Pos2::new(rect.right() - 10.0, rect.top() + 8.0),
             egui::Align2::RIGHT_TOP,
             format!("{:.0} {unit}", last),
             egui::FontId::proportional(11.5),
@@ -1121,17 +1608,33 @@ fn install_cjk_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
-fn apply_dark_theme(ctx: &egui::Context) {
-    let mut visuals = egui::Visuals::dark();
-    visuals.window_fill = BG_DARK;
-    visuals.panel_fill = PANEL_BG;
-    visuals.widgets.noninteractive.bg_fill = CARD_BG;
-    visuals.widgets.inactive.bg_fill = Color32::from_rgb(36, 46, 66);
-    visuals.widgets.hovered.bg_fill = Color32::from_rgb(48, 62, 88);
-    visuals.widgets.active.bg_fill = Color32::from_rgb(56, 189, 248);
-    visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(56, 189, 248, 70);
-    visuals.selection.stroke = Stroke::new(1.0_f32, ACCENT);
-    ctx.set_visuals(visuals);
+fn apply_fluent_theme(ctx: &egui::Context, p: &Palette, is_dark: bool) {
+    let mut style = (*ctx.style()).clone();
+    style.spacing.button_padding = Vec2::new(12.0, 6.0);
+    style.spacing.item_spacing = Vec2::new(8.0, 8.0);
+    style.spacing.slider_rail_height = 6.0;
+    style.visuals = if is_dark { egui::Visuals::dark() } else { egui::Visuals::light() };
+    style.visuals.window_fill = p.canvas;
+    style.visuals.panel_fill = p.sidebar;
+    style.visuals.extreme_bg_color = p.canvas;
+    style.visuals.faint_bg_color = p.subtle;
+    style.visuals.widgets.noninteractive.bg_fill = p.card;
+    style.visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, p.border_subtle);
+    style.visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, p.text_primary);
+    style.visuals.widgets.inactive.bg_fill = p.subtle;
+    style.visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, p.border_strong);
+    style.visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, p.text_primary);
+    style.visuals.widgets.inactive.corner_radius = CornerRadius::same(7);
+    style.visuals.widgets.hovered.bg_fill = p.hover;
+    style.visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, p.blue);
+    style.visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, p.text_primary);
+    style.visuals.widgets.hovered.corner_radius = CornerRadius::same(7);
+    style.visuals.widgets.active.bg_fill = p.blue;
+    style.visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
+    style.visuals.widgets.active.corner_radius = CornerRadius::same(7);
+    style.visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(p.blue.r(), p.blue.g(), p.blue.b(), 60);
+    style.visuals.selection.stroke = Stroke::new(1.0_f32, p.blue);
+    ctx.set_style(style);
 }
 
 fn query_autostart_enabled() -> bool {
@@ -1185,16 +1688,16 @@ fn main() -> eframe::Result<()> {
     let start_minimized = args.iter().any(|a| a == "--tray" || a == "--minimized");
 
     let icon = egui::IconData {
-        rgba: generate_fan_icon_rgba(),
-        width: 32,
-        height: 32,
+        rgba: app_icon_rgba_128(),
+        width: 128,
+        height: 128,
     };
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(APP_WINDOW_TITLE)
-            .with_inner_size([920.0, 620.0])
-            .with_min_inner_size([740.0, 500.0])
+            .with_inner_size([920.0, 640.0])
+            .with_min_inner_size([760.0, 520.0])
             .with_visible(!start_minimized)
             .with_icon(Arc::new(icon)),
         ..Default::default()

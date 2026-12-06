@@ -57,27 +57,31 @@ impl FanProfile {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    /// UI language: "zh" | "en"
+    pub language: String,
+    /// UI theme: "system" | "dark" | "light"
+    pub theme: String,
     /// "curve" | "auto" | "fixed" | "off" | "max"
     pub mode: String,
     /// Active profile name when mode == "curve"
     pub active_profile: String,
     /// Fixed fan duty percentage (0..=100) when mode == "fixed"
     pub fixed_duty: u8,
-    /// Polling interval in milliseconds (direct kernel IOCTL, zero subprocesses)
+    /// Polling interval in milliseconds
     pub poll_interval_ms: u64,
-    /// Hysteresis band in Celsius to prevent fan RPM hunting
+    /// Hysteresis band in Celsius
     pub hysteresis_c: f32,
-    /// Max duty change per tick when ramping down (smooth acoustic curve)
+    /// Max duty drop per tick
     pub max_step_down: u8,
-    /// Immediate 100% override temperature if ANY valid sensor >= this threshold
+    /// Immediate 100% override temperature
     pub emergency_temp_c: f32,
-    /// Re-assert duty periodically even if unchanged (seconds)
+    /// Keepalive write interval in seconds
     pub keepalive_sec: u64,
-    /// Sensor names to track (case-insensitive substring match); empty = max of all valid sensors
+    /// Tracked EC sensor names
     pub sensors: Vec<String>,
-    /// Active piecewise-linear fan curve points sorted by temp_c
+    /// Active piecewise-linear fan curve
     pub curve: Vec<CurvePoint>,
-    /// Saved named fan profiles (replicates Chrultrabook-Tools Profiles)
+    /// Saved named profiles
     pub profiles: Vec<FanProfile>,
 }
 
@@ -86,6 +90,8 @@ impl Default for Config {
         let profiles = FanProfile::defaults();
         let curve = profiles[0].curve.clone();
         Self {
+            language: "zh".into(),
+            theme: "system".into(),
             mode: "curve".into(),
             active_profile: "Balanced".into(),
             fixed_duty: 30,
@@ -140,14 +146,20 @@ impl Config {
         }
         let txt = toml::to_string_pretty(&cloned).map_err(|e| format!("serialize config: {e}"))?;
         let header = "# crosec-fan-rs configuration (auto hot-reloaded by CrosEcFan service)\n\
-                      # mode: \"curve\" | \"auto\" | \"fixed\" | \"off\" | \"max\"\n\
-                      # sensors: e.g. [\"SOC\"] or [] for max across all valid EC sensors\n\n";
+                      # language: \"zh\" | \"en\"\n\
+                      # mode: \"curve\" | \"auto\" | \"fixed\" | \"off\" | \"max\"\n\n";
         let tmp = path.with_extension("toml.tmp");
         fs::write(&tmp, format!("{header}{txt}")).map_err(|e| format!("write {}: {e}", tmp.display()))?;
         fs::rename(&tmp, path).map_err(|e| format!("rename {}: {e}", path.display()))
     }
 
     pub fn normalize(&mut self) {
+        if self.language != "en" {
+            self.language = "zh".into();
+        }
+        if !matches!(self.theme.as_str(), "system" | "dark" | "light") {
+            self.theme = "system".into();
+        }
         self.fixed_duty = self.fixed_duty.min(100);
         self.poll_interval_ms = self.poll_interval_ms.clamp(500, 30_000);
         self.hysteresis_c = self.hysteresis_c.clamp(0.0, 15.0);
