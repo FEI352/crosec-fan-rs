@@ -292,6 +292,10 @@ impl ChrultrabookApp {
         apply_fluent_theme(&cc.egui_ctx, &pal, init_dark);
 
         let tray = TrayController::new(!start_minimized, lang == Lang::En);
+        let pref_u8 = match theme_mode { ThemeMode::Light => 1, ThemeMode::Dark => 2, ThemeMode::System => 0 };
+        tray.set_theme_pref(pref_u8);
+        tray.set_active_mode(&init_cfg.mode);
+        tray::platform::apply_win11_menu_theme(pref_u8);
         tray::platform::spawn_tray_thread(tray.clone(), cc.egui_ctx.clone());
 
         let mut app = Self {
@@ -355,6 +359,9 @@ impl ChrultrabookApp {
         if self.theme_mode != next {
             self.theme_mode = next;
             self.cfg.theme = next.code().to_string();
+            let pref_u8 = match next { ThemeMode::Light => 1, ThemeMode::Dark => 2, ThemeMode::System => 0 };
+            self.tray.set_theme_pref(pref_u8);
+            tray::platform::apply_win11_menu_theme(pref_u8);
             let msg = match (self.lang, next) {
                 (Lang::Zh, ThemeMode::System) => "外观主题已设为跟随系统",
                 (Lang::Zh, ThemeMode::Light) => "已切换为浅色模式",
@@ -504,6 +511,7 @@ impl ChrultrabookApp {
                     self.temp_history.push_back(snap.target_temp_c);
                     self.rpm_history.push_back(rpm);
                     let duty_txt = snap.applied_duty.map(|d| format!("{d}%")).unwrap_or_else(|| self.lang.t("自动", "Auto").into());
+                    self.tray.set_active_mode(&snap.mode);
                     self.tray.set_tooltip(&format!(
                         "Chrultrabook Tools · {:.0}°C · {:.0} RPM · {}",
                         snap.target_temp_c, rpm, duty_txt
@@ -1674,9 +1682,6 @@ fn pill_tray(ui: &mut egui::Ui, p: &Palette, add_contents: impl FnOnce(&mut egui
         });
 }
 
-fn segmented_btn(ui: &mut egui::Ui, p: &Palette, text: &str, active: bool) -> egui::Response {
-    segmented_pill(ui, p, text, active, 64.0)
-}
 
 fn draw_sparkline_h(ui: &mut egui::Ui, p: &Palette, data: &VecDeque<f32>, min_v: f32, max_v: f32, col: Color32, unit: &str, h: f32) {
     let size = Vec2::new(ui.available_width(), h);

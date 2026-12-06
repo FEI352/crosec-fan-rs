@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub const APP_WINDOW_TITLE: &str = "Chrultrabook Tools";
@@ -15,6 +15,8 @@ pub struct TrayController {
     pub want_quit: Arc<AtomicBool>,
     pub window_visible: Arc<AtomicBool>,
     pub is_english: Arc<AtomicBool>,
+    pub theme_pref: Arc<AtomicU8>, // 0=system, 1=light, 2=dark
+    pub active_mode: Arc<Mutex<String>>,
     pub tooltip: Arc<Mutex<String>>,
     pub pending_mode: Arc<Mutex<Option<String>>>,
 }
@@ -25,6 +27,8 @@ impl TrayController {
             want_quit: Arc::new(AtomicBool::new(false)),
             window_visible: Arc::new(AtomicBool::new(start_visible)),
             is_english: Arc::new(AtomicBool::new(is_en)),
+            theme_pref: Arc::new(AtomicU8::new(0)),
+            active_mode: Arc::new(Mutex::new("curve".into())),
             tooltip: Arc::new(Mutex::new("Chrultrabook Tools".into())),
             pending_mode: Arc::new(Mutex::new(None)),
         }
@@ -32,6 +36,14 @@ impl TrayController {
 
     pub fn set_english(&self, en: bool) {
         self.is_english.store(en, Ordering::Relaxed);
+    }
+
+    pub fn set_theme_pref(&self, code: u8) {
+        self.theme_pref.store(code, Ordering::Relaxed);
+    }
+
+    pub fn set_active_mode(&self, m: &str) {
+        if let Ok(mut g) = self.active_mode.lock() { *g = m.to_string(); }
     }
 
     pub fn set_tooltip(&self, text: &str) {
@@ -83,6 +95,7 @@ pub mod platform {
 
     const MF_STRING: u32 = 0x0000_0000;
     const MF_SEPARATOR: u32 = 0x0000_0800;
+    const MF_CHECKED: u32 = 0x0000_0008;
     const TPM_RIGHTALIGN: u32 = 0x0008;
     const TPM_BOTTOMALIGN: u32 = 0x0020;
 
@@ -244,6 +257,34 @@ pub mod platform {
     #[link(name = "kernel32")]
     extern "system" {
         fn GetModuleHandleW(name: *const u16) -> HInstance;
+        fn LoadLibraryW(name: *const u16) -> HInstance;
+        fn GetProcAddress(module: HInstance, proc_name: *const u8) -> *mut c_void;
+    }
+
+    /// Opts the process Win32 HMENU / TrackPopupMenu into Windows 10/11 native Dark/Light Mode
+    /// via uxtheme.dll ordinals #135 (SetPreferredAppMode) and #136 (FlushMenuThemes).
+    pub fn apply_win11_menu_theme(pref: u8) {
+        // PreferredAppMode: 1 = AllowDark (follows Windows system), 2 = ForceDark, 3 = ForceLight
+        let app_mode: i32 = match pref {
+            1 => 3, // Light -> ForceLight
+            2 => 2, // Dark  -> ForceDark
+            _ => 1, // System -> AllowDark (automatically matches Windows Dark/Light)
+        };
+        unsafe {
+            let dll = to_w("uxtheme.dll");
+            let hmod = LoadLibraryW(dll.as_ptr());
+            if hmod.is_null() { return; }
+            let p_set = GetProcAddress(hmod, 135usize as *const u8);
+            let p_flush = GetProcAddress(hmod, 136usize as *const u8);
+            if !p_set.is_null() {
+                let set_fn: extern "system" fn(i32) -> i32 = std::mem::transmute(p_set);
+                let _ = set_fn(app_mode);
+            }
+            if !p_flush.is_null() {
+                let flush_fn: extern "system" fn() = std::mem::transmute(p_flush);
+                flush_fn();
+            }
+        }
     }
 
     #[link(name = "shell32")]
@@ -391,7 +432,10 @@ pub mod platform {
                         show_app_window(&st.egui_ctx, &st.ctrl);
                     }
                 } else if ev == WM_RBUTTONUP {
+                    apply_win11_menu_theme(st.ctrl.theme_pref.load(Ordering::Relaxed));
                     let en = st.ctrl.is_english.load(Ordering::Relaxed);
+                    let cur_m = st.ctrl.active_mode.lock().map(|g| g.clone()).unwrap_or_default();
+                    let flag_for = |m: &str| if cur_m.eq_ignore_ascii_case(m) { MF_STRING | MF_CHECKED } else { MF_STRING };
                     unsafe {
                         let menu = CreatePopupMenu();
                         let s_open = to_w(if en { "Open Chrultrabook Tools" } else { "打开主窗口" });
@@ -402,10 +446,10 @@ pub mod platform {
                         let s_quit = to_w(if en { "Exit Tray (Keep Service)" } else { "退出托盘界面" });
                         AppendMenuW(menu, MF_STRING, ID_OPEN, s_open.as_ptr());
                         AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
-                        AppendMenuW(menu, MF_STRING, ID_MODE_CURVE, s_curve.as_ptr());
-                        AppendMenuW(menu, MF_STRING, ID_MODE_AUTO, s_auto.as_ptr());
-                        AppendMenuW(menu, MF_STRING, ID_MODE_MAX, s_max.as_ptr());
-                        AppendMenuW(menu, MF_STRING, ID_MODE_OFF, s_off.as_ptr());
+                        AppendMenuW(menu, flag_for("curve"), ID_MODE_CURVE, s_curve.as_ptr());
+                        AppendMenuW(menu, flag_for("auto"), ID_MODE_AUTO, s_auto.as_ptr());
+                        AppendMenuW(menu, flag_for("max"), ID_MODE_MAX, s_max.as_ptr());
+                        AppendMenuW(menu, flag_for("off"), ID_MODE_OFF, s_off.as_ptr());
                         AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
                         AppendMenuW(menu, MF_STRING, ID_QUIT, s_quit.as_ptr());
                         let mut pt = Point { x: 0, y: 0 };
@@ -479,6 +523,7 @@ pub mod platform {
 
     pub fn spawn_tray_thread(ctrl: TrayController, egui_ctx: egui::Context) {
         thread::spawn(move || {
+            apply_win11_menu_theme(ctrl.theme_pref.load(Ordering::Relaxed));
             let icon = load_embedded_icon(32);
             let _ = TRAY_STATE.set(TrayThreadState { ctrl: ctrl.clone(), egui_ctx, icon });
             let cls = to_w("CrosEcToolsTrayClass");
@@ -536,6 +581,7 @@ pub mod platform {
     use super::TrayController;
     use eframe::egui;
     pub fn query_system_dark_mode() -> bool { true }
+    pub fn apply_win11_menu_theme(_pref: u8) {}
     pub fn apply_win11_window_chrome(_is_dark: bool, _set_icons: bool) -> bool { true }
     pub fn show_app_window(_ctx: &egui::Context, ctrl: &TrayController) {
         ctrl.window_visible.store(true, std::sync::atomic::Ordering::SeqCst);
