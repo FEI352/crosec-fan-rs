@@ -136,6 +136,36 @@ pub mod platform {
         u_callback_message: u32,
         h_icon: HIcon,
         sz_tip: [u16; 128],
+        dw_state: u32,
+        dw_state_mask: u32,
+        sz_info: [u16; 256],
+        u_timeout_or_version: u32,
+        sz_info_title: [u16; 64],
+        dw_info_flags: u32,
+        guid_item: [u8; 16],
+        h_balloon_icon: HIcon,
+    }
+
+    impl NotifyIconDataW {
+        fn zeroed(hwnd: HWnd, u_id: u32) -> Self {
+            Self {
+                cb_size: size_of::<Self>() as u32,
+                hwnd,
+                u_id,
+                u_flags: 0,
+                u_callback_message: 0,
+                h_icon: std::ptr::null_mut(),
+                sz_tip: [0u16; 128],
+                dw_state: 0,
+                dw_state_mask: 0,
+                sz_info: [0u16; 256],
+                u_timeout_or_version: 0,
+                sz_info_title: [0u16; 64],
+                dw_info_flags: 0,
+                guid_item: [0u8; 16],
+                h_balloon_icon: std::ptr::null_mut(),
+            }
+        }
     }
 
     #[link(name = "user32")]
@@ -334,15 +364,10 @@ pub mod platform {
 
     fn update_tray_tooltip(hwnd: HWnd, st: &TrayThreadState) {
         let tip = st.ctrl.tooltip.lock().map(|g| g.clone()).unwrap_or_default();
-        let mut nid = NotifyIconDataW {
-            cb_size: size_of::<NotifyIconDataW>() as u32,
-            hwnd,
-            u_id: 1,
-            u_flags: NIF_TIP,
-            u_callback_message: WM_TRAY,
-            h_icon: st.icon,
-            sz_tip: [0u16; 128],
-        };
+        let mut nid = NotifyIconDataW::zeroed(hwnd, 1);
+        nid.u_flags = NIF_TIP;
+        nid.u_callback_message = WM_TRAY;
+        nid.h_icon = st.icon;
         fill_tip(&mut nid.sz_tip, &tip);
         unsafe { Shell_NotifyIconW(NIM_MODIFY, &mut nid) };
     }
@@ -417,15 +442,7 @@ pub mod platform {
                     }
                     ID_QUIT => {
                         st.ctrl.want_quit.store(true, Ordering::SeqCst);
-                        let mut nid = NotifyIconDataW {
-                            cb_size: size_of::<NotifyIconDataW>() as u32,
-                            hwnd,
-                            u_id: 1,
-                            u_flags: 0,
-                            u_callback_message: 0,
-                            h_icon: std::ptr::null_mut(),
-                            sz_tip: [0u16; 128],
-                        };
+                        let mut nid = NotifyIconDataW::zeroed(hwnd, 1);
                         unsafe { Shell_NotifyIconW(NIM_DELETE, &mut nid) };
                         show_app_window(&st.egui_ctx, &st.ctrl);
                         st.egui_ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -487,15 +504,10 @@ pub mod platform {
                 if hwnd.is_null() {
                     return;
                 }
-                let mut nid = NotifyIconDataW {
-                    cb_size: size_of::<NotifyIconDataW>() as u32,
-                    hwnd,
-                    u_id: 1,
-                    u_flags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
-                    u_callback_message: WM_TRAY,
-                    h_icon: icon,
-                    sz_tip: [0u16; 128],
-                };
+                let mut nid = NotifyIconDataW::zeroed(hwnd, 1);
+                nid.u_flags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+                nid.u_callback_message = WM_TRAY;
+                nid.h_icon = icon;
                 fill_tip(&mut nid.sz_tip, "Chrultrabook Tools");
                 Shell_NotifyIconW(NIM_ADD, &mut nid);
                 SetTimer(hwnd, 1, 5000, std::ptr::null());
