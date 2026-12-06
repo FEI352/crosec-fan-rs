@@ -596,62 +596,17 @@ impl ChrultrabookApp {
             self.switch_tab(nt);
         }
 
-        // Bottom sidebar pinned cleanly with exact fixed heights (NEVER use ui.columns inside bottom_up!)
-        let footer_h = 152.0_f32;
+        // Clean minimalist sidebar footer: hardware chip + service status only (Theme & Language live in Settings)
+        let footer_h = 56.0_f32;
         let spare = (ui.available_height() - footer_h).max(16.0);
         ui.add_space(spare);
 
-        // Theme 3-way pill (System / Light / Dark)
-        let pill_w = nav_w;
-        egui::Frame::new()
-            .fill(p.canvas)
-            .stroke(Stroke::new(1.0_f32, p.border_subtle))
-            .corner_radius(CornerRadius::same(8))
-            .inner_margin(egui::Margin::same(3))
-            .show(ui, |ui| {
-                ui.set_width(pill_w - 6.0);
-                ui.spacing_mut().item_spacing.x = 3.0;
-                let bw = ((pill_w - 6.0) - 6.0) / 3.0;
-                ui.horizontal(|ui| {
-                    if segmented_pill(ui, p, l.t("自动", "Auto"), self.theme_mode == ThemeMode::System, bw).clicked() {
-                        self.set_theme(ThemeMode::System);
-                    }
-                    if segmented_pill(ui, p, l.t("浅色", "Light"), self.theme_mode == ThemeMode::Light, bw).clicked() {
-                        self.set_theme(ThemeMode::Light);
-                    }
-                    if segmented_pill(ui, p, l.t("深色", "Dark"), self.theme_mode == ThemeMode::Dark, bw).clicked() {
-                        self.set_theme(ThemeMode::Dark);
-                    }
-                });
-            });
-        ui.add_space(6.0);
-
-        // Language 2-way pill (中文 / English)
-        egui::Frame::new()
-            .fill(p.canvas)
-            .stroke(Stroke::new(1.0_f32, p.border_subtle))
-            .corner_radius(CornerRadius::same(8))
-            .inner_margin(egui::Margin::same(3))
-            .show(ui, |ui| {
-                ui.set_width(pill_w - 6.0);
-                ui.spacing_mut().item_spacing.x = 3.0;
-                let bw = ((pill_w - 6.0) - 3.0) / 2.0;
-                ui.horizontal(|ui| {
-                    if segmented_pill(ui, p, "中文", self.lang == Lang::Zh, bw).clicked() {
-                        self.set_lang(Lang::Zh);
-                    }
-                    if segmented_pill(ui, p, "English", self.lang == Lang::En, bw).clicked() {
-                        self.set_lang(Lang::En);
-                    }
-                });
-            });
-        ui.add_space(10.0);
-
         if !self.snap.chip.name.is_empty() {
             ui.horizontal(|ui| {
-                ui.add_space(4.0);
+                ui.add_space(6.0);
                 ui.label(RichText::new(format!("EC · {}", self.snap.chip.name)).size(11.0).color(p.text_muted));
             });
+            ui.add_space(2.0);
         }
         let (dot_col, status_txt) = if self.snap.connected {
             (p.green, l.t("后台服务运行中", "Service Online"))
@@ -659,7 +614,7 @@ impl ChrultrabookApp {
             (p.rose, l.t("后台服务未连接", "Service Offline"))
         };
         ui.horizontal(|ui| {
-            ui.add_space(4.0);
+            ui.add_space(6.0);
             ui.label(RichText::new("●").color(dot_col).size(10.0));
             ui.label(RichText::new(status_txt).size(11.5).color(p.text_muted));
         });
@@ -1401,52 +1356,59 @@ impl ChrultrabookApp {
 
         full_card(ui, p, |ui| {
             ui.label(RichText::new(l.t("外观与语言", "Appearance & Language")).size(14.5).strong().color(p.text_primary));
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
+            ui.add_space(12.0);
+            let mut picked_theme = None;
+            let mut picked_lang = None;
+            let mut picked_font = None;
+            let mut picked_scale = None;
+            egui::Grid::new("settings_appearance_grid").spacing([20.0, 12.0]).show(ui, |ui| {
                 ui.label(RichText::new(l.t("外观主题", "Theme")).color(p.text_secondary));
-                ui.add_space(12.0);
-                if segmented_btn(ui, p, l.t("跟随系统", "System"), self.theme_mode == ThemeMode::System).clicked() { self.set_theme(ThemeMode::System); }
-                if segmented_btn(ui, p, l.t("浅色模式", "Light"), self.theme_mode == ThemeMode::Light).clicked() { self.set_theme(ThemeMode::Light); }
-                if segmented_btn(ui, p, l.t("深色模式", "Dark"), self.theme_mode == ThemeMode::Dark).clicked() { self.set_theme(ThemeMode::Dark); }
-            });
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
+                pill_tray(ui, p, |ui| {
+                    if segmented_pill(ui, p, l.t("跟随系统", "System"), self.theme_mode == ThemeMode::System, 76.0).clicked() { picked_theme = Some(ThemeMode::System); }
+                    if segmented_pill(ui, p, l.t("浅色", "Light"), self.theme_mode == ThemeMode::Light, 68.0).clicked() { picked_theme = Some(ThemeMode::Light); }
+                    if segmented_pill(ui, p, l.t("深色", "Dark"), self.theme_mode == ThemeMode::Dark, 68.0).clicked() { picked_theme = Some(ThemeMode::Dark); }
+                });
+                ui.end_row();
+
                 ui.label(RichText::new(l.t("显示语言", "Language")).color(p.text_secondary));
-                ui.add_space(12.0);
-                if segmented_btn(ui, p, "简体中文", self.lang == Lang::Zh).clicked() { self.set_lang(Lang::Zh); }
-                if segmented_btn(ui, p, "English", self.lang == Lang::En).clicked() { self.set_lang(Lang::En); }
-            });
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
+                pill_tray(ui, p, |ui| {
+                    if segmented_pill(ui, p, "简体中文", self.lang == Lang::Zh, 80.0).clicked() { picked_lang = Some(Lang::Zh); }
+                    if segmented_pill(ui, p, "English", self.lang == Lang::En, 80.0).clicked() { picked_lang = Some(Lang::En); }
+                });
+                ui.end_row();
+
                 ui.label(RichText::new(l.t("界面字体", "Font Family")).color(p.text_secondary));
-                ui.add_space(12.0);
-                let mut picked_font = None;
-                for fp in [FontPreset::ZhiSong, FontPreset::WenKai, FontPreset::STFangsong, FontPreset::SystemSans] {
-                    if segmented_pill(ui, p, fp.label(l), self.font_preset == fp, 88.0).clicked() {
-                        picked_font = Some(fp);
+                pill_tray(ui, p, |ui| {
+                    for fp in [FontPreset::ZhiSong, FontPreset::WenKai, FontPreset::STFangsong, FontPreset::SystemSans] {
+                        if segmented_pill(ui, p, fp.label(l), self.font_preset == fp, 90.0).clicked() {
+                            picked_font = Some(fp);
+                        }
                     }
-                }
-                if let Some(fp) = picked_font {
-                    self.set_font(ui.ctx(), fp);
-                }
+                });
+                ui.end_row();
+
+                ui.label(RichText::new(l.t("界面缩放", "Interface Scale")).color(p.text_secondary));
+                pill_tray(ui, p, |ui| {
+                    for (scale, lbl) in [(0.9, "90%"), (1.0, "100%"), (1.15, "115%"), (1.25, "125%"), (1.5, "150%")] {
+                        if segmented_pill(ui, p, lbl, (self.ui_scale - scale).abs() < 0.02, 54.0).clicked() {
+                            picked_scale = Some(scale);
+                        }
+                    }
+                });
+                ui.end_row();
             });
+            if let Some(th) = picked_theme { self.set_theme(th); }
+            if let Some(lg) = picked_lang { self.set_lang(lg); }
+            if let Some(fp) = picked_font { self.set_font(ui.ctx(), fp); }
+            if let Some(sc) = picked_scale { self.ui_scale = sc; ui.ctx().set_pixels_per_point(sc); }
+
             if !self.loaded_font_names.is_empty() {
+                ui.add_space(8.0);
                 ui.label(RichText::new(match l {
-                    Lang::Zh => format!("当前生效字体链：{}", self.loaded_font_names.join(" → ")),
-                    Lang::En => format!("Active font fallback chain: {}", self.loaded_font_names.join(" -> ")),
+                    Lang::Zh => format!("当前字体链：{}", self.loaded_font_names.join(" → ")),
+                    Lang::En => format!("Active font chain: {}", self.loaded_font_names.join(" -> ")),
                 }).size(11.5).color(p.text_muted));
             }
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(l.t("界面缩放", "Interface Scale")).color(p.text_secondary));
-                ui.add_space(12.0);
-                for (scale, lbl) in [(0.9, "90%"), (1.0, "100%"), (1.15, "115%"), (1.25, "125%"), (1.5, "150%")] {
-                    if segmented_btn(ui, p, lbl, (self.ui_scale - scale).abs() < 0.02).clicked() {
-                        self.ui_scale = scale;
-                        ui.ctx().set_pixels_per_point(scale);
-                    }
-                }
-            });
         });
 
         ui.add_space(12.0);
@@ -1540,6 +1502,9 @@ impl eframe::App for ChrultrabookApp {
             )
             .show(ctx, |ui| self.render_sidebar(ui, &pal));
 
+        if !self.status_banner.is_empty() && self.banner_anim_start.elapsed() >= Duration::from_millis(4500) {
+            self.status_banner.clear();
+        }
         if !self.status_banner.is_empty() {
             let bt = (self.banner_anim_start.elapsed().as_secs_f32() / 0.18).clamp(0.0, 1.0);
             if bt < 1.0 { ctx.request_repaint(); }
@@ -1650,6 +1615,18 @@ fn segmented_pill(ui: &mut egui::Ui, p: &Palette, text: &str, active: bool, widt
     let tc = if active || resp.hovered() { p.text_primary } else { p.text_muted };
     ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, text, egui::FontId::proportional(11.5), tc);
     resp
+}
+
+fn pill_tray(ui: &mut egui::Ui, p: &Palette, add_contents: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::new()
+        .fill(p.canvas)
+        .stroke(Stroke::new(1.0_f32, p.border_subtle))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(egui::Margin::same(3))
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.x = 3.0;
+            ui.horizontal(add_contents);
+        });
 }
 
 fn segmented_btn(ui: &mut egui::Ui, p: &Palette, text: &str, active: bool) -> egui::Response {
