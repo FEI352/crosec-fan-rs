@@ -540,7 +540,7 @@ impl ChrultrabookApp {
         }
 
         // Bottom sidebar pinned cleanly with exact fixed heights (NEVER use ui.columns inside bottom_up!)
-        let footer_h = 128.0_f32;
+        let footer_h = 152.0_f32;
         let spare = (ui.available_height() - footer_h).max(16.0);
         ui.add_space(spare);
 
