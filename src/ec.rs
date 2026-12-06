@@ -1,14 +1,18 @@
+use serde::{Deserialize, Serialize};
 use std::fmt;
 
 // ChromeOS EC Host Commands & Memory Map Offsets (verified against coolstar/crosecbus & ChromiumOS ec_commands.h)
-pub const EC_MEMMAP_TEMP_SENSOR: u32 = 0x00; // 16 bytes (0x00..0x0F)
-pub const EC_MEMMAP_FAN: usize = 0x10; // 4 x u16 LE (0x10..0x17)
-pub const EC_MEMMAP_TEMP_SENSOR_B: usize = 0x18; // 8 bytes (0x18..0x1F)
-pub const EC_MEMMAP_ID: usize = 0x20; // 'E', 'C'
+pub const EC_MEMMAP_TEMP_SENSOR: u32 = 0x00;
+pub const EC_MEMMAP_FAN: usize = 0x10;
+pub const EC_MEMMAP_TEMP_SENSOR_B: usize = 0x18;
+pub const EC_MEMMAP_ID: usize = 0x20;
 pub const EC_MEMMAP_THERMAL_VERSION: usize = 0x23;
 pub const EC_MEMMAP_THERMAL_BLOCK_LEN: u32 = 0x24;
 
-pub const EC_TEMP_SENSOR_OFFSET: i32 = 200; // Kelvin offset: C = raw + 200 - 273 = raw - 73
+pub const EC_MEMMAP_BATT_BASE: u32 = 0x40;
+pub const EC_MEMMAP_BATT_LEN: u32 = 0x40; // 0x40..0x7F
+
+pub const EC_TEMP_SENSOR_OFFSET: i32 = 200;
 pub const EC_TEMP_SENSOR_NOT_CALIBRATED: u8 = 0xFC;
 
 pub const EC_FAN_SPEED_ENTRIES: usize = 4;
@@ -16,13 +20,18 @@ pub const EC_FAN_SPEED_NOT_PRESENT: u16 = 0xFFFF;
 pub const EC_FAN_SPEED_STALLED: u16 = 0xFFFE;
 
 pub const EC_CMD_GET_VERSION: u32 = 0x0002;
+pub const EC_CMD_GET_CHIP_INFO: u32 = 0x0005;
+pub const EC_CMD_PWM_GET_KEYBOARD_BACKLIGHT: u32 = 0x0022;
+pub const EC_CMD_PWM_SET_KEYBOARD_BACKLIGHT: u32 = 0x0023;
 pub const EC_CMD_PWM_SET_FAN_DUTY: u32 = 0x0024;
 pub const EC_CMD_THERMAL_AUTO_FAN_CTRL: u32 = 0x0052;
 pub const EC_CMD_TEMP_SENSOR_GET_INFO: u32 = 0x0070;
+pub const EC_CMD_CHARGE_CONTROL: u32 = 0x0096;
+pub const EC_CMD_CHARGE_CURRENT_LIMIT: u32 = 0x00A1;
 
 pub const EC_RES_INVALID_VERSION: u32 = 6;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TempSensorReading {
     pub index: usize,
     pub name: String,
@@ -30,17 +39,55 @@ pub struct TempSensorReading {
     pub temp_k: i32,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct FanReading {
     pub index: usize,
-    pub rpm: Option<u16>, // None = stalled, Some(rpm) = spinning/0
+    pub rpm: Option<u16>,
     pub stalled: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ThermalSnapshot {
     pub sensors: Vec<TempSensorReading>,
     pub fans: Vec<FanReading>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct ChipInfo {
+    pub vendor: String,
+    pub name: String,
+    pub revision: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct BatteryInfo {
+    pub present: bool,
+    pub ac_present: bool,
+    pub charging: bool,
+    pub discharging: bool,
+    pub voltage_mv: u32,
+    pub current_ma: i32,
+    pub remaining_mah: u32,
+    pub last_full_mah: u32,
+    pub design_cap_mah: u32,
+    pub design_voltage_mv: u32,
+    pub cycle_count: u32,
+    pub charge_pct: f32,
+    pub health_pct: f32,
+    pub power_w: f32,
+    pub flags: u8,
+    pub manufacturer: String,
+    pub model: String,
+    pub serial: String,
+    pub chemistry: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct ChargeControlState {
+    pub supported: bool,
+    pub mode: String, // "normal" | "idle" | "discharge"
+    pub lower_soc: i8,
+    pub upper_soc: i8,
 }
 
 #[derive(Debug)]
@@ -50,6 +97,11 @@ impl fmt::Display for EcError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.0)
     }
+}
+
+fn parse_cstr(slice: &[u8]) -> String {
+    let end = slice.iter().position(|b| *b == 0).unwrap_or(slice.len());
+    String::from_utf8_lossy(&slice[..end]).trim().to_string()
 }
 
 pub struct CrosEc {
@@ -72,8 +124,7 @@ impl CrosEc {
         for idx in 0..24u8 {
             if let Ok(resp) = self.inner.xcmd(EC_CMD_TEMP_SENSOR_GET_INFO, 0, &[idx], 33) {
                 if resp.len() >= 32 {
-                    let end = resp[..32].iter().position(|b| *b == 0).unwrap_or(32);
-                    let name = String::from_utf8_lossy(&resp[..end]).trim().to_string();
+                    let name = parse_cstr(&resp[..32]);
                     if !name.is_empty() {
                         self.sensor_names[idx as usize] = Some(name);
                     }
@@ -87,14 +138,21 @@ impl CrosEc {
         if resp.len() < 64 {
             return Err(EcError(format!("short version response ({} bytes)", resp.len())));
         }
-        let parse_cstr = |slice: &[u8]| {
-            let end = slice.iter().position(|b| *b == 0).unwrap_or(slice.len());
-            String::from_utf8_lossy(&slice[..end]).trim().to_string()
-        };
         Ok((parse_cstr(&resp[0..32]), parse_cstr(&resp[32..64])))
     }
 
-    /// Reads ALL temp sensors and ALL fan RPMs in ONE single kernel IOCTL (~15us, 0 subprocesses).
+    pub fn get_chip_info(&self) -> Result<ChipInfo, EcError> {
+        let resp = self.inner.xcmd(EC_CMD_GET_CHIP_INFO, 0, &[], 96)?;
+        if resp.len() < 96 {
+            return Err(EcError(format!("short chipinfo response ({} bytes)", resp.len())));
+        }
+        Ok(ChipInfo {
+            vendor: parse_cstr(&resp[0..32]),
+            name: parse_cstr(&resp[32..64]),
+            revision: parse_cstr(&resp[64..96]),
+        })
+    }
+
     pub fn read_thermal_snapshot(&self) -> Result<ThermalSnapshot, EcError> {
         let mem = self.inner.rdmem(EC_MEMMAP_TEMP_SENSOR, EC_MEMMAP_THERMAL_BLOCK_LEN)?;
         if mem.len() < EC_MEMMAP_THERMAL_BLOCK_LEN as usize {
@@ -103,8 +161,7 @@ impl CrosEc {
         if mem[EC_MEMMAP_ID] != b'E' || mem[EC_MEMMAP_ID + 1] != b'C' {
             return Err(EcError(format!(
                 "invalid EC memmap magic: {:02x} {:02x}",
-                mem[EC_MEMMAP_ID],
-                mem[EC_MEMMAP_ID + 1]
+                mem[EC_MEMMAP_ID], mem[EC_MEMMAP_ID + 1]
             )));
         }
 
@@ -115,9 +172,7 @@ impl CrosEc {
             if raw < EC_TEMP_SENSOR_NOT_CALIBRATED {
                 let temp_k = raw as i32 + EC_TEMP_SENSOR_OFFSET;
                 let temp_c = temp_k - 273;
-                let name = self.sensor_names[i]
-                    .clone()
-                    .unwrap_or_else(|| format!("Sensor{i}"));
+                let name = self.sensor_names[i].clone().unwrap_or_else(|| format!("Sensor{i}"));
                 sensors.push(TempSensorReading { index: i, name, temp_c, temp_k });
             }
         }
@@ -128,9 +183,7 @@ impl CrosEc {
                     let idx = 16 + j;
                     let temp_k = raw as i32 + EC_TEMP_SENSOR_OFFSET;
                     let temp_c = temp_k - 273;
-                    let name = self.sensor_names[idx]
-                        .clone()
-                        .unwrap_or_else(|| format!("Sensor{idx}"));
+                    let name = self.sensor_names[idx].clone().unwrap_or_else(|| format!("Sensor{idx}"));
                     sensors.push(TempSensorReading { index: idx, name, temp_c, temp_k });
                 }
             }
@@ -153,13 +206,139 @@ impl CrosEc {
         Ok(ThermalSnapshot { sensors, fans })
     }
 
-    /// Sets duty percentage (0..=100) for all fans via EC_CMD_PWM_SET_FAN_DUTY (v0, fallback v1).
+    pub fn read_battery_info(&self) -> Result<BatteryInfo, EcError> {
+        let mem = self.inner.rdmem(EC_MEMMAP_BATT_BASE, EC_MEMMAP_BATT_LEN)?;
+        if mem.len() < 0x40 {
+            return Err(EcError(format!("short battery memmap read ({} bytes)", mem.len())));
+        }
+        let u32_at = |off: usize| u32::from_le_bytes([mem[off], mem[off + 1], mem[off + 2], mem[off + 3]]);
+        let voltage_mv = u32_at(0x00);
+        let rate_raw = u32_at(0x04);
+        let remaining_mah = u32_at(0x08);
+        let flags = mem[0x0C];
+        let design_cap_mah = u32_at(0x10);
+        let design_voltage_mv = u32_at(0x14);
+        let last_full_mah = u32_at(0x18);
+        let cycle_count = u32_at(0x1C);
+
+        let ac_present = (flags & 0x01) != 0;
+        let present = (flags & 0x02) != 0;
+        let discharging = (flags & 0x04) != 0;
+        let charging = (flags & 0x08) != 0;
+
+        let mag_ma = if (rate_raw as i32) < 0 {
+            (rate_raw as i32).wrapping_neg()
+        } else {
+            rate_raw as i32
+        };
+        let current_ma = if discharging { -mag_ma } else { mag_ma };
+        let charge_pct = if last_full_mah > 0 {
+            ((remaining_mah as f32 / last_full_mah as f32) * 100.0).clamp(0.0, 100.0)
+        } else {
+            0.0
+        };
+        let health_pct = if design_cap_mah > 0 {
+            ((last_full_mah as f32 / design_cap_mah as f32) * 100.0).clamp(0.0, 120.0)
+        } else {
+            0.0
+        };
+        let power_w = (voltage_mv as f32 * current_ma as f32) / 1_000_000.0;
+
+        Ok(BatteryInfo {
+            present,
+            ac_present,
+            charging,
+            discharging,
+            voltage_mv,
+            current_ma,
+            remaining_mah,
+            last_full_mah,
+            design_cap_mah,
+            design_voltage_mv,
+            cycle_count,
+            charge_pct,
+            health_pct,
+            power_w,
+            flags,
+            manufacturer: parse_cstr(&mem[0x20..0x28]),
+            model: parse_cstr(&mem[0x28..0x30]),
+            serial: parse_cstr(&mem[0x30..0x38]),
+            chemistry: parse_cstr(&mem[0x38..0x40]),
+        })
+    }
+
+    pub fn get_keyboard_backlight(&self) -> Option<u8> {
+        let resp = self.inner.xcmd(EC_CMD_PWM_GET_KEYBOARD_BACKLIGHT, 0, &[], 2).ok()?;
+        if resp.len() >= 2 {
+            if resp[1] == 0 { Some(0) } else { Some(resp[0].min(100)) }
+        } else {
+            None
+        }
+    }
+
+    pub fn set_keyboard_backlight(&self, percent: u8) -> Result<(), EcError> {
+        let pct = percent.min(100);
+        self.inner.xcmd(EC_CMD_PWM_SET_KEYBOARD_BACKLIGHT, 0, &[pct], 0)?;
+        Ok(())
+    }
+
+    pub fn get_charge_control(&self) -> ChargeControlState {
+        // EC_CMD_CHARGE_CONTROL v2/v3 GET: mode=0, cmd=1 (GET), flags=0, lower=-1, upper=-1
+        let req = [0u8, 0, 0, 0, 1, 0, 0xFF, 0xFF];
+        for ver in [3u32, 2u32] {
+            if let Ok(resp) = self.inner.xcmd(EC_CMD_CHARGE_CONTROL, ver, &req, 8) {
+                if resp.len() >= 6 {
+                    let mode_u32 = u32::from_le_bytes([resp[0], resp[1], resp[2], resp[3]]);
+                    let mode = match mode_u32 {
+                        0 => "normal",
+                        1 => "idle",
+                        2 => "discharge",
+                        _ => "unknown",
+                    }
+                    .to_string();
+                    return ChargeControlState {
+                        supported: true,
+                        mode,
+                        lower_soc: resp[4] as i8,
+                        upper_soc: resp[5] as i8,
+                    };
+                }
+            }
+        }
+        ChargeControlState::default()
+    }
+
+    pub fn set_charge_control(&self, mode: &str, lower: i8, upper: i8) -> Result<(), EcError> {
+        let mode_val: u32 = match mode.to_ascii_lowercase().as_str() {
+            "idle" => 1,
+            "discharge" => 2,
+            _ => 0,
+        };
+        let mb = mode_val.to_le_bytes();
+        // v2/v3 SET: mode(4) + cmd(0=SET) + flags(0) + lower(i8) + upper(i8)
+        let req = [mb[0], mb[1], mb[2], mb[3], 0, 0, lower as u8, upper as u8];
+        for ver in [3u32, 2u32] {
+            match self.inner.xcmd(EC_CMD_CHARGE_CONTROL, ver, &req, 8) {
+                Ok(_) => return Ok(()),
+                Err(e) if e.0.contains(&format!("EC_RES={EC_RES_INVALID_VERSION}")) => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        // Fallback v1 (mode only, no sustainer)
+        self.inner.xcmd(EC_CMD_CHARGE_CONTROL, 1, &mb, 0)?;
+        Ok(())
+    }
+
+    pub fn set_charge_current_limit(&self, ma: u32) -> Result<(), EcError> {
+        self.inner.xcmd(EC_CMD_CHARGE_CURRENT_LIMIT, 0, &ma.to_le_bytes(), 0)?;
+        Ok(())
+    }
+
     pub fn set_fan_duty_all(&self, percent: u8) -> Result<(), EcError> {
         let pct = (percent.min(100) as u32).to_le_bytes();
         match self.inner.xcmd(EC_CMD_PWM_SET_FAN_DUTY, 0, &pct, 0) {
             Ok(_) => Ok(()),
             Err(e) if e.0.contains(&format!("EC_RES={EC_RES_INVALID_VERSION}")) => {
-                // Fallback to v1 per-fan command
                 for fan_idx in 0..EC_FAN_SPEED_ENTRIES as u8 {
                     let mut payload = [0u8; 5];
                     payload[0..4].copy_from_slice(&pct);
@@ -172,7 +351,6 @@ impl CrosEc {
         }
     }
 
-    /// Restores EC firmware automatic thermal fan control (failsafe).
     pub fn set_fan_auto_all(&self) -> Result<(), EcError> {
         match self.inner.xcmd(EC_CMD_THERMAL_AUTO_FAN_CTRL, 0, &[], 0) {
             Ok(_) => Ok(()),
@@ -186,8 +364,6 @@ impl CrosEc {
         }
     }
 }
-
-// ── Windows Kernel Driver Backend (\\.\GOOG0004 / \\.\CrosEC) ───────────────
 
 #[cfg(windows)]
 mod platform {
@@ -205,9 +381,6 @@ mod platform {
     const FILE_SHARE_WRITE: u32 = 0x0000_0002;
     const OPEN_EXISTING: u32 = 3;
 
-    // Verified against coolstar/crosecbus/crosecbus/userspaceQueue.h:
-    // CTL_CODE(0x80EC, 0x801, METHOD_BUFFERED=0, FILE_READ_DATA|FILE_WRITE_DATA=3) = 0x80ECE004
-    // CTL_CODE(0x80EC, 0x802, METHOD_BUFFERED=0, FILE_READ_DATA=1)                 = 0x80EC6008
     const IOCTL_CROSEC_XCMD: u32 = (0x80EC << 16) | (3 << 14) | (0x801 << 2);
     const IOCTL_CROSEC_RDMEM: u32 = (0x80EC << 16) | (1 << 14) | (0x802 << 2);
     const CROSEC_MEMMAP_SIZE: usize = 0xFF;
@@ -293,7 +466,7 @@ mod platform {
                 last_err = unsafe { GetLastError() };
             }
             Err(EcError(format!(
-                "failed to open \\\\.\\GOOG0004 or \\\\.\\CrosEC (Win32 error {last_err}; ensure CoolStar crosecbus driver is installed and running as Administrator/SYSTEM)"
+                "failed to open \\\\.\\GOOG0004 or \\\\.\\CrosEC (Win32 error {last_err})"
             )))
         }
 
@@ -343,11 +516,7 @@ mod platform {
                     result: 0xFF,
                 };
                 unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        &hdr as *const _ as *const u8,
-                        buf.as_mut_ptr(),
-                        hdr_sz,
-                    );
+                    std::ptr::copy_nonoverlapping(&hdr as *const _ as *const u8, buf.as_mut_ptr(), hdr_sz);
                 }
                 if !out_data.is_empty() {
                     buf[hdr_sz..hdr_sz + out_data.len()].copy_from_slice(out_data);
@@ -367,7 +536,6 @@ mod platform {
                 };
                 if ok == 0 {
                     let err = unsafe { GetLastError() };
-                    // Retry transient STATUS_RETRY / ERROR_RETRY (1237) / ERROR_BUSY (170)
                     if attempt < 3 && matches!(err, 1237 | 170 | 21) {
                         thread::sleep(Duration::from_millis(5));
                         continue;
@@ -386,8 +554,6 @@ mod platform {
     }
 }
 
-// ── Linux /dev/cros_ec Backend (Chromebook Linux native support) ───────────
-
 #[cfg(target_os = "linux")]
 mod platform {
     use super::EcError;
@@ -395,10 +561,6 @@ mod platform {
     use std::mem::size_of;
     use std::os::unix::io::AsRawFd;
 
-    // Linux drivers/platform/chrome/cros_ec_chardev.h:
-    // #define CROS_EC_DEV_IOC_V2 0xEC
-    // #define CROS_EC_DEV_IOCXCMD_V2 _IOWR(0xEC, 0, struct cros_ec_command_v2) = 0xC014EC00
-    // #define CROS_EC_DEV_IOCRDMEM_V2 _IOWR(0xEC, 1, struct cros_ec_readmem_v2) = 0xC108EC01
     const CROS_EC_DEV_IOCXCMD_V2: u64 = 0xC014_EC00;
     const CROS_EC_DEV_IOCRDMEM_V2: u64 = 0xC108_EC01;
     const CROSEC_MEMMAP_SIZE: usize = 0xFF;
@@ -441,11 +603,7 @@ mod platform {
             if (offset as usize) + (bytes as usize) > CROSEC_MEMMAP_SIZE {
                 return Err(EcError("rdmem out of range".into()));
             }
-            let mut req = CrosEcReadMem {
-                offset,
-                bytes,
-                buffer: [0u8; CROSEC_MEMMAP_SIZE],
-            };
+            let mut req = CrosEcReadMem { offset, bytes, buffer: [0u8; CROSEC_MEMMAP_SIZE] };
             let ret = unsafe { ioctl(self.file.as_raw_fd(), CROS_EC_DEV_IOCRDMEM_V2, &mut req) };
             if ret < 0 {
                 return Err(EcError(format!("CROS_EC_DEV_IOCRDMEM_V2 failed: {}", std::io::Error::last_os_error())));

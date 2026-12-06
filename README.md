@@ -1,79 +1,29 @@
-# crosec-fan-rs
+# crosec-fan-rs (Chrultrabook Tools · Rust Native)
 
-Zero-subprocess, zero-WebView2 native Rust fan controller & Windows Service for Chromebooks running Windows (Chrultrabook / CoolStar `crosecbus.sys`) and Linux (`/dev/cros_ec`).
+Zero-subprocess, zero-WebView2 **100% pure Rust** replica of Chrultrabook Tools & ChromeOS EC Fan Controller for Chromebooks running Windows (`crosecbus.sys`) and Linux (`/dev/cros_ec`).
 
-## Why this exists
+## Architecture (Split SYSTEM Service + Unprivileged Native GUI)
 
-GUI utilities like `chrultrabook-tools` spawn `ectool.exe` + `conhost.exe` ~450 times/minute while holding 6 `msedgewebview2.exe` renderer processes in memory — driving Windows `EventLog` (`Event 4688`), security auditing, and kernel overhead sky-high.
+1. **`crosec-fan.exe`** (705 KB) — Native Windows Service (`CrosEcFan`, runs as `LocalSystem`):
+   - Talks directly to `\\.\GOOG0004` (`crosecbus.sys`) via Win32 `DeviceIoControl` (`IOCTL_CROSEC_RDMEM` / `IOCTL_CROSEC_XCMD`).
+   - **0 subprocesses/min** (no `ectool.exe`, no `conhost.exe`, zero `Event 4688` audit storm).
+   - **~0.8 MB private RAM, 0.0% CPU**.
+   - 24/7 fan curve control with asymmetric hysteresis, downward ramp slew limiting, emergency 88 °C 100% override, S0ix Modern Standby resume resync, and failsafe EC auto restore on shutdown.
+   - Exposes token-authenticated localhost JSON-RPC (`127.0.0.1:19804`, token in `C:\ProgramData\crosec-fan\ipc.token`) so the desktop GUI works **without UAC elevation prompts**.
 
-`crosec-fan-rs` talks **directly to the `\\.\GOOG0004` (`crosecbus.sys`) kernel driver via Win32 `DeviceIoControl`** (`IOCTL_CROSEC_RDMEM = 0x80EC6008` / `IOCTL_CROSEC_XCMD = 0x80ECE004`):
-
-- **0 subprocess spawns/min** (zero `ectool.exe`, zero `conhost.exe`, zero `Event 4688` storm)
-- **0 WebView2 processes** (pure ~500 KB native binary, ~2 MB RAM, 0.0% CPU)
-- **One single 36-byte `RDMEM` IOCTL** reads all 24 temp sensors + 4 fan RPM channels in ~15 us
-- **Asymmetric hysteresis + downward ramp slew-limiting** (eliminates fan RPM hunting)
-- **Emergency thermal override** (>= 88 C immediately forces 100% duty)
-- **Failsafe shutdown**: service stop / OS shutdown automatically restores EC firmware auto control (`EC_CMD_THERMAL_AUTO_FAN_CTRL`)
-- **Modern Standby (S0ix) resume re-sync**: native `SERVICE_CONTROL_POWEREVENT` handler re-applies curve immediately on wake
-- **Live hot-reload**: edits to `C:\ProgramData\crosec-fan\config.toml` apply within 2 seconds without restarting
-
-## Usage
-
-```powershell
-# Inspect live EC version, all temp sensors, fan RPMs, and active curve target
-crosec-fan.exe status
-
-# Manual overrides
-crosec-fan.exe duty 35
-crosec-fan.exe auto
-
-# Install as native Windows Service (replaces chrultrabook-tools)
-powershell -ExecutionPolicy Bypass -File install-windows.ps1
-```
-
-## Configuration (`C:\ProgramData\crosec-fan\config.toml`)
-
-Auto-generated on first run and hot-reloaded on save:
-
-```toml
-mode = "curve"          # "curve" | "auto" | "fixed"
-fixed_duty = 30
-poll_interval_ms = 2000
-hysteresis_c = 2.5
-max_step_down = 5
-emergency_temp_c = 88.0
-keepalive_sec = 30
-sensors = ["SOC"]       # [] = max across all valid EC sensors
-
-[[curve]]
-temp_c = 36.0
-duty = 0
-[[curve]]
-temp_c = 42.0
-duty = 18
-[[curve]]
-temp_c = 48.0
-duty = 30
-[[curve]]
-temp_c = 55.0
-duty = 45
-[[curve]]
-temp_c = 65.0
-duty = 65
-[[curve]]
-temp_c = 75.0
-duty = 85
-[[curve]]
-temp_c = 85.0
-duty = 100
-```
+2. **`crosec-tools-gui.exe`** (3.4 MB) — 100% Pure Rust Native Desktop & System Tray GUI (`eframe`/`egui` + Win32 `Shell_NotifyIconW`):
+   - **0 WebView2 processes, 0 Electron, 0 UAC prompts**.
+   - **Home**: Live SOC temp, dual fan RPM, PWM duty, 4 mode buttons (Auto / Off / Max / Custom Curve), quick Profile switcher, manual Fixed Duty slider, **Keyboard Brightness** (0–100% EC control), live Temp & Fan RPM sparkline graphs, and all EC sensor readouts.
+   - **Custom Fan**: Interactive mouse-draggable fan curve editor with real-time operating point crosshair, multi-profile manager (`Balanced`, `Silent`, `Performance`, custom profiles), sensor checkboxes, and hysteresis/ramp tuning.
+   - **Battery**: Live charge %, health %, voltage/current/watts, cycle count, **Battery Sustainer** (e.g. 75–80% charge limit), Battery Mode (`Normal` / `Idle` / `Discharge`), and Charge Current Limit (mA).
+   - **Diagnostics**: On-demand EC Chip/Version, Temp Sensors, Battery, EC Console, Coreboot (`cbmem`), SPI, Protocol & PD logs with 1-click Copy (zero background polling).
+   - **System Tray**: Native Win32 tray icon with live temperature/RPM hover tooltip, left-click show/hide toggle, right-click quick mode switch, and 0.0% CPU sleep while minimized.
 
 ## Build
 
 ```bash
-# Native Linux (/dev/cros_ec)
-cargo test && cargo build --release
-
-# Cross-compile standalone Windows x86_64 binary from Linux
-cargo build --release --target x86_64-pc-windows-gnu
+cargo test
+cargo build --release --bin crosec-fan --target x86_64-pc-windows-gnu
+cargo build --release --features gui --bin crosec-tools-gui --target x86_64-pc-windows-gnu
+cargo build --release --bin crosec-fan --target x86_64-unknown-linux-musl
 ```

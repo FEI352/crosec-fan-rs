@@ -25,7 +25,6 @@ const SERVICE_CONTROL_POWEREVENT: u32 = 13;
 
 const PBT_APMRESUMEAUTOMATIC: u32 = 0x0012;
 const PBT_APMRESUMESUSPEND: u32 = 0x0007;
-
 const NO_ERROR: u32 = 0;
 
 #[repr(C)]
@@ -114,11 +113,9 @@ extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
         SERVICE_RUNNING,
         SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN | SERVICE_ACCEPT_POWEREVENT,
     );
-
     if let Some(g) = GLOBALS.get() {
         run_daemon_loop(g.cfg_path.clone(), g.stop.clone(), g.resync.clone());
     }
-
     set_status(SERVICE_STOPPED, 0);
 }
 
@@ -130,18 +127,12 @@ pub fn run_windows_service(cfg_path: PathBuf) -> Result<(), String> {
     });
     let name_w: Vec<u16> = "CrosEcFan".encode_utf16().chain(std::iter::once(0)).collect();
     let table = [
-        ServiceTableEntryW {
-            lp_service_name: name_w.as_ptr(),
-            lp_service_proc: Some(service_main),
-        },
-        ServiceTableEntryW {
-            lp_service_name: std::ptr::null(),
-            lp_service_proc: None,
-        },
+        ServiceTableEntryW { lp_service_name: name_w.as_ptr(), lp_service_proc: Some(service_main) },
+        ServiceTableEntryW { lp_service_name: std::ptr::null(), lp_service_proc: None },
     ];
     let ok = unsafe { StartServiceCtrlDispatcherW(table.as_ptr()) };
     if ok == 0 {
-        return Err("StartServiceCtrlDispatcherW failed (use `crosec-fan daemon` when running interactively)".into());
+        return Err("StartServiceCtrlDispatcherW failed".into());
     }
     Ok(())
 }

@@ -8,11 +8,59 @@ pub struct CurvePoint {
     pub duty: u8,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct FanProfile {
+    pub name: String,
+    pub curve: Vec<CurvePoint>,
+}
+
+impl FanProfile {
+    pub fn defaults() -> Vec<Self> {
+        vec![
+            FanProfile {
+                name: "Balanced".into(),
+                curve: vec![
+                    CurvePoint { temp_c: 36.0, duty: 0 },
+                    CurvePoint { temp_c: 42.0, duty: 18 },
+                    CurvePoint { temp_c: 48.0, duty: 30 },
+                    CurvePoint { temp_c: 55.0, duty: 45 },
+                    CurvePoint { temp_c: 65.0, duty: 65 },
+                    CurvePoint { temp_c: 75.0, duty: 85 },
+                    CurvePoint { temp_c: 85.0, duty: 100 },
+                ],
+            },
+            FanProfile {
+                name: "Silent".into(),
+                curve: vec![
+                    CurvePoint { temp_c: 44.0, duty: 0 },
+                    CurvePoint { temp_c: 52.0, duty: 15 },
+                    CurvePoint { temp_c: 60.0, duty: 28 },
+                    CurvePoint { temp_c: 70.0, duty: 48 },
+                    CurvePoint { temp_c: 80.0, duty: 75 },
+                    CurvePoint { temp_c: 88.0, duty: 100 },
+                ],
+            },
+            FanProfile {
+                name: "Performance".into(),
+                curve: vec![
+                    CurvePoint { temp_c: 35.0, duty: 25 },
+                    CurvePoint { temp_c: 45.0, duty: 45 },
+                    CurvePoint { temp_c: 55.0, duty: 65 },
+                    CurvePoint { temp_c: 65.0, duty: 85 },
+                    CurvePoint { temp_c: 75.0, duty: 100 },
+                ],
+            },
+        ]
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
-    /// "curve" | "auto" | "fixed"
+    /// "curve" | "auto" | "fixed" | "off" | "max"
     pub mode: String,
+    /// Active profile name when mode == "curve"
+    pub active_profile: String,
     /// Fixed fan duty percentage (0..=100) when mode == "fixed"
     pub fixed_duty: u8,
     /// Polling interval in milliseconds (direct kernel IOCTL, zero subprocesses)
@@ -27,14 +75,19 @@ pub struct Config {
     pub keepalive_sec: u64,
     /// Sensor names to track (case-insensitive substring match); empty = max of all valid sensors
     pub sensors: Vec<String>,
-    /// Piecewise-linear fan curve points sorted by temp_c
+    /// Active piecewise-linear fan curve points sorted by temp_c
     pub curve: Vec<CurvePoint>,
+    /// Saved named fan profiles (replicates Chrultrabook-Tools Profiles)
+    pub profiles: Vec<FanProfile>,
 }
 
 impl Default for Config {
     fn default() -> Self {
+        let profiles = FanProfile::defaults();
+        let curve = profiles[0].curve.clone();
         Self {
             mode: "curve".into(),
+            active_profile: "Balanced".into(),
             fixed_duty: 30,
             poll_interval_ms: 2000,
             hysteresis_c: 2.5,
@@ -42,15 +95,8 @@ impl Default for Config {
             emergency_temp_c: 88.0,
             keepalive_sec: 30,
             sensors: vec!["SOC".into()],
-            curve: vec![
-                CurvePoint { temp_c: 36.0, duty: 0 },
-                CurvePoint { temp_c: 42.0, duty: 18 },
-                CurvePoint { temp_c: 48.0, duty: 30 },
-                CurvePoint { temp_c: 55.0, duty: 45 },
-                CurvePoint { temp_c: 65.0, duty: 65 },
-                CurvePoint { temp_c: 75.0, duty: 85 },
-                CurvePoint { temp_c: 85.0, duty: 100 },
-            ],
+            curve,
+            profiles,
         }
     }
 }
@@ -67,24 +113,38 @@ impl Config {
         }
     }
 
+    pub fn data_dir() -> PathBuf {
+        Self::default_path()
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| PathBuf::from("."))
+    }
+
     pub fn load_or_create(path: &Path) -> Result<Self, String> {
         if !path.exists() {
             let def = Self::default();
-            if let Some(parent) = path.parent() {
-                let _ = fs::create_dir_all(parent);
-            }
-            if let Ok(txt) = toml::to_string_pretty(&def) {
-                let header = "# crosec-fan-rs configuration (auto hot-reloaded every tick)\n\
-                              # mode: \"curve\" | \"auto\" (EC firmware auto) | \"fixed\"\n\
-                              # sensors: e.g. [\"SOC\"] or [] for max across all valid EC sensors\n\n";
-                let _ = fs::write(path, format!("{header}{txt}"));
-            }
+            let _ = def.save(path);
             return Ok(def);
         }
         let raw = fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
         let mut cfg: Config = toml::from_str(&raw).map_err(|e| format!("parse {}: {e}", path.display()))?;
         cfg.normalize();
         Ok(cfg)
+    }
+
+    pub fn save(&self, path: &Path) -> Result<(), String> {
+        let mut cloned = self.clone();
+        cloned.normalize();
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let txt = toml::to_string_pretty(&cloned).map_err(|e| format!("serialize config: {e}"))?;
+        let header = "# crosec-fan-rs configuration (auto hot-reloaded by CrosEcFan service)\n\
+                      # mode: \"curve\" | \"auto\" | \"fixed\" | \"off\" | \"max\"\n\
+                      # sensors: e.g. [\"SOC\"] or [] for max across all valid EC sensors\n\n";
+        let tmp = path.with_extension("toml.tmp");
+        fs::write(&tmp, format!("{header}{txt}")).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+        fs::rename(&tmp, path).map_err(|e| format!("rename {}: {e}", path.display()))
     }
 
     pub fn normalize(&mut self) {
@@ -94,13 +154,36 @@ impl Config {
         self.max_step_down = self.max_step_down.clamp(1, 100);
         self.emergency_temp_c = self.emergency_temp_c.clamp(70.0, 105.0);
         self.keepalive_sec = self.keepalive_sec.clamp(5, 300);
+        if self.profiles.is_empty() {
+            self.profiles = FanProfile::defaults();
+        }
+        for prof in &mut self.profiles {
+            for pt in &mut prof.curve {
+                pt.temp_c = pt.temp_c.clamp(20.0, 100.0);
+                pt.duty = pt.duty.min(100);
+            }
+            prof.curve.sort_by(|a, b| a.temp_c.total_cmp(&b.temp_c));
+        }
         for pt in &mut self.curve {
+            pt.temp_c = pt.temp_c.clamp(20.0, 100.0);
             pt.duty = pt.duty.min(100);
         }
         self.curve.sort_by(|a, b| a.temp_c.total_cmp(&b.temp_c));
+        if self.curve.is_empty() {
+            self.curve = self.profiles[0].curve.clone();
+        }
     }
 
-    /// Piecewise-linear interpolation along the sorted curve.
+    pub fn select_profile(&mut self, name: &str) -> bool {
+        if let Some(p) = self.profiles.iter().find(|p| p.name == name) {
+            self.active_profile = p.name.clone();
+            self.curve = p.curve.clone();
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn interpolate_duty(&self, temp_c: f32) -> u8 {
         if self.curve.is_empty() {
             return if temp_c >= 75.0 { 100 } else if temp_c >= 50.0 { 40 } else { 0 };
@@ -135,10 +218,7 @@ pub struct FanControllerState {
 }
 
 impl FanControllerState {
-    /// Compute next fan duty with upward immediacy, downward hysteresis,
-    /// smooth downward step-limiting, and emergency thermal override.
     pub fn compute_next_duty(&mut self, cfg: &Config, target_temp_c: f32, max_any_temp_c: f32) -> Option<u8> {
-        // Emergency safety override regardless of mode (except if hardware already >= emergency)
         if max_any_temp_c >= cfg.emergency_temp_c {
             self.last_effective_temp = Some(max_any_temp_c);
             self.last_applied_duty = Some(100);
@@ -151,6 +231,16 @@ impl FanControllerState {
                 self.last_effective_temp = Some(target_temp_c);
                 None
             }
+            "off" => {
+                self.last_applied_duty = Some(0);
+                self.last_effective_temp = Some(target_temp_c);
+                Some(0)
+            }
+            "max" => {
+                self.last_applied_duty = Some(100);
+                self.last_effective_temp = Some(target_temp_c);
+                Some(100)
+            }
             "fixed" => {
                 let d = cfg.fixed_duty.min(100);
                 self.last_applied_duty = Some(d);
@@ -158,9 +248,6 @@ impl FanControllerState {
                 Some(d)
             }
             _ => {
-                // "curve" mode with asymmetric hysteresis:
-                // - Rising temp applies immediately (responsive cooling)
-                // - Falling temp requires dropping below (last_effective_temp - hysteresis_c)
                 let eff_temp = match self.last_effective_temp {
                     None => target_temp_c,
                     Some(prev_t) => {
@@ -203,22 +290,24 @@ mod tests {
         assert_eq!(cfg.interpolate_duty(30.0), 0);
         assert_eq!(cfg.interpolate_duty(36.0), 0);
         assert_eq!(cfg.interpolate_duty(48.0), 30);
-        assert_eq!(cfg.interpolate_duty(51.5), 38); // midpoint 48->55 (30->45)
+        assert_eq!(cfg.interpolate_duty(51.5), 38);
         assert_eq!(cfg.interpolate_duty(85.0), 100);
         assert_eq!(cfg.interpolate_duty(95.0), 100);
     }
 
     #[test]
-    fn test_hysteresis_and_emergency() {
-        let cfg = Config::default();
+    fn test_hysteresis_and_modes() {
+        let mut cfg = Config::default();
         let mut st = FanControllerState::default();
-        // Ramp up immediately
         assert_eq!(st.compute_next_duty(&cfg, 55.0, 55.0), Some(45));
-        // Small drop within 2.5C hysteresis holds steady at 45%
         assert_eq!(st.compute_next_duty(&cfg, 53.0, 53.0), Some(45));
-        // Larger drop beyond hysteresis steps down smoothly by max_step_down (5%)
         assert_eq!(st.compute_next_duty(&cfg, 48.0, 48.0), Some(40));
-        // Emergency temperature overrides immediately to 100%
         assert_eq!(st.compute_next_duty(&cfg, 50.0, 88.0), Some(100));
+        cfg.mode = "off".into();
+        assert_eq!(st.compute_next_duty(&cfg, 50.0, 50.0), Some(0));
+        cfg.mode = "max".into();
+        assert_eq!(st.compute_next_duty(&cfg, 50.0, 50.0), Some(100));
+        cfg.mode = "auto".into();
+        assert_eq!(st.compute_next_duty(&cfg, 50.0, 50.0), None);
     }
 }

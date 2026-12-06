@@ -1,13 +1,32 @@
 [package]
 name = "crosec-fan"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
-description = "Zero-subprocess native Rust ChromeOS EC fan controller & Windows service via direct CrosEC kernel IOCTL"
+description = "Zero-subprocess native Rust Chrultrabook Tools & ChromeOS EC Fan Controller (Windows Service + Pure Rust egui Desktop/Tray GUI + Linux)"
 license = "MIT"
+
+[lib]
+name = "crosec_fan"
+path = "src/lib.rs"
+
+[[bin]]
+name = "crosec-fan"
+path = "src/main.rs"
+
+[[bin]]
+name = "crosec-tools-gui"
+path = "src/gui.rs"
+required-features = ["gui"]
+
+[features]
+default = []
+gui = ["dep:eframe"]
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 toml = "0.8"
+eframe = { version = "0.31", optional = true, default-features = false, features = ["default_fonts", "glow"] }
 
 [profile.release]
 opt-level = "z"
