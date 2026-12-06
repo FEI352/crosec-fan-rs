@@ -539,61 +539,72 @@ impl ChrultrabookApp {
             self.switch_tab(nt);
         }
 
-        // Bottom sidebar: Service status + 3-way Theme pill (System/Light/Dark) + 2-way Language pill (中文/English)
-        ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-            ui.add_space(6.0);
-            let (dot_col, status_txt) = if self.snap.connected {
-                (p.green, l.t("后台服务运行中", "Service Online"))
-            } else {
-                (p.rose, l.t("后台服务未连接", "Service Offline"))
-            };
-            ui.horizontal(|ui| {
-                ui.add_space(6.0);
-                ui.label(RichText::new("●").color(dot_col).size(10.0));
-                ui.label(RichText::new(status_txt).size(11.5).color(p.text_muted));
-            });
-            if !self.snap.chip.name.is_empty() {
+        // Bottom sidebar pinned cleanly with exact fixed heights (NEVER use ui.columns inside bottom_up!)
+        let footer_h = 128.0_f32;
+        let spare = (ui.available_height() - footer_h).max(16.0);
+        ui.add_space(spare);
+
+        // Theme 3-way pill (System / Light / Dark)
+        let pill_w = nav_w;
+        egui::Frame::new()
+            .fill(p.canvas)
+            .stroke(Stroke::new(1.0_f32, p.border_subtle))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(egui::Margin::same(3))
+            .show(ui, |ui| {
+                ui.set_width(pill_w - 6.0);
+                ui.spacing_mut().item_spacing.x = 3.0;
+                let bw = ((pill_w - 6.0) - 6.0) / 3.0;
                 ui.horizontal(|ui| {
-                    ui.add_space(6.0);
-                    ui.label(RichText::new(format!("EC · {}", self.snap.chip.name)).size(11.0).color(p.text_muted));
+                    if segmented_pill(ui, p, l.t("自动", "Auto"), self.theme_mode == ThemeMode::System, bw).clicked() {
+                        self.set_theme(ThemeMode::System);
+                    }
+                    if segmented_pill(ui, p, l.t("浅色", "Light"), self.theme_mode == ThemeMode::Light, bw).clicked() {
+                        self.set_theme(ThemeMode::Light);
+                    }
+                    if segmented_pill(ui, p, l.t("深色", "Dark"), self.theme_mode == ThemeMode::Dark, bw).clicked() {
+                        self.set_theme(ThemeMode::Dark);
+                    }
                 });
-            }
-            ui.add_space(8.0);
+            });
+        ui.add_space(6.0);
 
-            // Language 2-way pill
-            egui::Frame::new()
-                .fill(p.canvas)
-                .stroke(Stroke::new(1.0_f32, p.border_subtle))
-                .corner_radius(CornerRadius::same(8))
-                .inner_margin(egui::Margin::same(3))
-                .show(ui, |ui| {
-                    ui.columns(2, |cols| {
-                        if segmented_btn(&mut cols[0], p, "中文", self.lang == Lang::Zh).clicked() { self.set_lang(Lang::Zh); }
-                        if segmented_btn(&mut cols[1], p, "English", self.lang == Lang::En).clicked() { self.set_lang(Lang::En); }
-                    });
+        // Language 2-way pill (中文 / English)
+        egui::Frame::new()
+            .fill(p.canvas)
+            .stroke(Stroke::new(1.0_f32, p.border_subtle))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(egui::Margin::same(3))
+            .show(ui, |ui| {
+                ui.set_width(pill_w - 6.0);
+                ui.spacing_mut().item_spacing.x = 3.0;
+                let bw = ((pill_w - 6.0) - 3.0) / 2.0;
+                ui.horizontal(|ui| {
+                    if segmented_pill(ui, p, "中文", self.lang == Lang::Zh, bw).clicked() {
+                        self.set_lang(Lang::Zh);
+                    }
+                    if segmented_pill(ui, p, "English", self.lang == Lang::En, bw).clicked() {
+                        self.set_lang(Lang::En);
+                    }
                 });
-            ui.add_space(6.0);
+            });
+        ui.add_space(10.0);
 
-            // Theme 3-way pill (System / Light / Dark)
-            egui::Frame::new()
-                .fill(p.canvas)
-                .stroke(Stroke::new(1.0_f32, p.border_subtle))
-                .corner_radius(CornerRadius::same(8))
-                .inner_margin(egui::Margin::same(3))
-                .show(ui, |ui| {
-                    ui.columns(3, |cols| {
-                        if segmented_btn(&mut cols[0], p, l.t("自动", "Auto"), self.theme_mode == ThemeMode::System).clicked() {
-                            self.set_theme(ThemeMode::System);
-                        }
-                        if segmented_btn(&mut cols[1], p, l.t("浅色", "Light"), self.theme_mode == ThemeMode::Light).clicked() {
-                            self.set_theme(ThemeMode::Light);
-                        }
-                        if segmented_btn(&mut cols[2], p, l.t("深色", "Dark"), self.theme_mode == ThemeMode::Dark).clicked() {
-                            self.set_theme(ThemeMode::Dark);
-                        }
-                    });
-                });
+        if !self.snap.chip.name.is_empty() {
+            ui.horizontal(|ui| {
+                ui.add_space(4.0);
+                ui.label(RichText::new(format!("EC · {}", self.snap.chip.name)).size(11.0).color(p.text_muted));
+            });
+        }
+        let (dot_col, status_txt) = if self.snap.connected {
+            (p.green, l.t("后台服务运行中", "Service Online"))
+        } else {
+            (p.rose, l.t("后台服务未连接", "Service Offline"))
+        };
+        ui.horizontal(|ui| {
             ui.add_space(4.0);
+            ui.label(RichText::new("●").color(dot_col).size(10.0));
+            ui.label(RichText::new(status_txt).size(11.5).color(p.text_muted));
         });
     }
 
@@ -657,12 +668,14 @@ impl ChrultrabookApp {
                     let fill = lerp_color(p.subtle, tint, anim);
                     let stroke_col = lerp_color(p.border_subtle, *col, anim);
                     let txt_col = lerp_color(p.text_secondary, p.text_primary, anim);
-                    let btn = egui::Button::new(RichText::new(*label).size(13.5).strong().color(txt_col))
-                        .fill(fill)
-                        .stroke(Stroke::new(1.0_f32 + 0.6_f32 * anim, stroke_col))
-                        .corner_radius(CornerRadius::same(8))
-                        .min_size(Vec2::new(cols[i].available_width(), 42.0));
-                    if cols[i].add(btn).clicked() {
+                    let rect = cols[i].allocate_space(Vec2::new(cols[i].available_width(), 42.0)).1;
+                    let resp = cols[i].interact(rect, egui::Id::new(("mode_card_hit", *m)), Sense::click());
+                    let hov = cols[i].ctx().animate_bool_with_time(egui::Id::new(("mode_hov", *m)), resp.hovered() && !selected, 0.14);
+                    let final_fill = if selected { fill } else { lerp_color(fill, p.hover, hov) };
+                    cols[i].painter().rect_filled(rect, CornerRadius::same(8), final_fill);
+                    cols[i].painter().rect_stroke(rect, CornerRadius::same(8), Stroke::new(1.0_f32 + 0.6_f32 * anim, stroke_col), egui::StrokeKind::Inside);
+                    cols[i].painter().text(rect.center(), egui::Align2::CENTER_CENTER, *label, egui::FontId::proportional(13.5), txt_col);
+                    if resp.clicked() {
                         self.set_mode(m, None, None);
                     }
                 }
@@ -713,8 +726,9 @@ impl ChrultrabookApp {
             });
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                let w = (ui.available_width() - 78.0).max(120.0);
-                let sl = ui.add_sized([w, 22.0], egui::Slider::new(&mut self.kb_slider, 0..=100).step_by(10.0).show_value(false));
+                let w = (ui.available_width() - 82.0).max(160.0);
+                ui.spacing_mut().slider_width = w;
+                let sl = ui.add(egui::Slider::new(&mut self.kb_slider, 0..=100).step_by(10.0).show_value(false));
                 let apply_kb = sl.drag_stopped() || (sl.changed() && !sl.dragged()) || subtle_button(ui, p, l.t("应用", "Apply")).clicked();
                 if apply_kb {
                     let tok = read_token();
@@ -1546,14 +1560,21 @@ fn subtle_button(ui: &mut egui::Ui, p: &Palette, text: &str) -> egui::Response {
     )
 }
 
+fn segmented_pill(ui: &mut egui::Ui, p: &Palette, text: &str, active: bool, width: f32) -> egui::Response {
+    let (_, rect) = ui.allocate_space(Vec2::new(width.max(36.0), 26.0));
+    let resp = ui.interact(rect, ui.make_persistent_id(text), Sense::click());
+    let bg = if active { p.card } else if resp.hovered() { p.hover } else { Color32::TRANSPARENT };
+    ui.painter().rect_filled(rect, CornerRadius::same(6), bg);
+    if active {
+        ui.painter().rect_stroke(rect, CornerRadius::same(6), Stroke::new(1.0_f32, p.border_strong), egui::StrokeKind::Inside);
+    }
+    let tc = if active || resp.hovered() { p.text_primary } else { p.text_muted };
+    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, text, egui::FontId::proportional(11.5), tc);
+    resp
+}
+
 fn segmented_btn(ui: &mut egui::Ui, p: &Palette, text: &str, active: bool) -> egui::Response {
-    ui.add(
-        egui::Button::new(RichText::new(text).size(11.5).color(if active { p.text_primary } else { p.text_muted }))
-            .fill(if active { p.card } else { Color32::TRANSPARENT })
-            .stroke(if active { Stroke::new(1.0_f32, p.border_strong) } else { Stroke::NONE })
-            .corner_radius(CornerRadius::same(6))
-            .min_size(Vec2::new(ui.available_width().min(76.0).max(46.0), 25.0)),
-    )
+    segmented_pill(ui, p, text, active, 64.0)
 }
 
 fn draw_sparkline(ui: &mut egui::Ui, p: &Palette, data: &VecDeque<f32>, min_v: f32, max_v: f32, col: Color32, unit: &str) {
