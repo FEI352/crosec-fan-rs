@@ -623,15 +623,16 @@ impl ChrultrabookApp {
     fn render_home(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let l = self.lang;
         ui.horizontal(|ui| {
-            ui.label(RichText::new(l.t("系统概览", "Overview")).size(21.0).strong().color(p.text_primary));
+            ui.label(RichText::new(l.t("硬件仪表盘", "Dashboard")).size(21.0).strong().color(p.text_primary));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if subtle_button(ui, p, l.t("刷新", "Refresh")).clicked() {
                     self.poll_snapshot();
                 }
             });
         });
-        ui.add_space(12.0);
+        ui.add_space(10.0);
 
+        // Row 1: 4 Crisp Dashboard KPI Cards
         ui.columns(4, |cols| {
             let mode_str = if self.snap.mode == "curve" {
                 self.profile_display_name(&self.snap.active_profile)
@@ -652,7 +653,7 @@ impl ChrultrabookApp {
             } else {
                 format!("{} / {}", self.snap.fans[0].rpm.unwrap_or(0), self.snap.fans[1].rpm.unwrap_or(0))
             };
-            metric_card(&mut cols[2], p, l.t("风扇转速", "Fan Speed"), &fan_txt, p.text_primary);
+            metric_card(&mut cols[2], p, l.t("双风扇转速", "Fan Speed"), &fan_txt, p.text_primary);
 
             let duty_txt = match self.snap.applied_duty {
                 Some(d) => format!("{d} %"),
@@ -661,47 +662,38 @@ impl ChrultrabookApp {
             metric_card(&mut cols[3], p, l.t("目标占空比", "Target Duty"), &duty_txt, p.violet);
         });
 
-        ui.add_space(12.0);
+        ui.add_space(10.0);
 
+        // Row 2: HERO CENTERPIECE — Interactive Live Fan Curve + Mode & Profile Controls right on Dashboard!
         full_card(ui, p, |ui| {
-            ui.label(RichText::new(l.t("风扇运行模式", "Fan Mode")).size(14.0).strong().color(p.text_primary));
-            ui.add_space(8.0);
-            ui.columns(4, |cols| {
-                let modes = [
-                    ("auto", l.t("自动温控", "Auto"), p.green),
-                    ("off", l.t("停转静音", "Off"), p.text_secondary),
-                    ("max", l.t("全速运转", "Max"), p.rose),
-                    ("curve", l.t("自定义曲线", "Custom"), p.blue),
-                ];
-                for (i, (m, label, col)) in modes.iter().enumerate() {
-                    let selected = self.cfg.mode.eq_ignore_ascii_case(m);
-                    let anim = cols[i].ctx().animate_bool_with_time(egui::Id::new(("mode_btn", *m)), selected, 0.18);
-                    let tint = Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 34);
-                    let fill = lerp_color(p.subtle, tint, anim);
-                    let stroke_col = lerp_color(p.border_subtle, *col, anim);
-                    let txt_col = lerp_color(p.text_secondary, p.text_primary, anim);
-                    let rect = cols[i].allocate_space(Vec2::new(cols[i].available_width(), 42.0)).1;
-                    let resp = cols[i].interact(rect, egui::Id::new(("mode_card_hit", *m)), Sense::click());
-                    let hov = cols[i].ctx().animate_bool_with_time(egui::Id::new(("mode_hov", *m)), resp.hovered() && !selected, 0.14);
-                    let final_fill = if selected { fill } else { lerp_color(fill, p.hover, hov) };
-                    cols[i].painter().rect_filled(rect, CornerRadius::same(8), final_fill);
-                    cols[i].painter().rect_stroke(rect, CornerRadius::same(8), Stroke::new(1.0_f32 + 0.6_f32 * anim, stroke_col), egui::StrokeKind::Inside);
-                    cols[i].painter().text(rect.center(), egui::Align2::CENTER_CENTER, *label, egui::FontId::proportional(13.5), txt_col);
-                    if resp.clicked() {
-                        self.set_mode(m, None, None);
-                    }
-                }
-            });
+            let mut picked_mode: Option<&str> = None;
+            let mut picked_prof: Option<String> = None;
+            let mut do_save_apply = false;
+            let mut goto_curves = false;
 
-            ui.add_space(12.0);
             ui.horizontal(|ui| {
-                ui.label(RichText::new(l.t("曲线方案", "Profile")).size(13.0).color(p.text_secondary));
+                ui.label(RichText::new(l.t("实时风扇曲线", "Live Fan Curve")).size(14.5).strong().color(p.text_primary));
+                ui.add_space(8.0);
+                // Inline 4-mode segmented pill tray
+                pill_tray(ui, p, |ui| {
+                    for (m, lbl) in [
+                        ("auto", l.t("自动", "Auto")),
+                        ("off", l.t("停转", "Off")),
+                        ("max", l.t("全速", "Max")),
+                        ("curve", l.t("曲线", "Custom")),
+                    ] {
+                        let sel = self.cfg.mode.eq_ignore_ascii_case(m);
+                        if segmented_pill(ui, p, lbl, sel, 56.0).clicked() {
+                            picked_mode = Some(m);
+                        }
+                    }
+                });
+                ui.add_space(6.0);
                 let cur_prof = self.cfg.active_profile.clone();
                 let cur_disp = self.profile_display_name(&cur_prof);
-                let mut picked_prof: Option<String> = None;
-                egui::ComboBox::from_id_salt("home_profile_combo")
+                egui::ComboBox::from_id_salt("dash_profile_combo")
                     .selected_text(&cur_disp)
-                    .width(120.0)
+                    .width(104.0)
                     .show_ui(ui, |ui| {
                         for pr in &self.cfg.profiles {
                             let disp = self.profile_display_name(&pr.name);
@@ -710,85 +702,131 @@ impl ChrultrabookApp {
                             }
                         }
                     });
-                if let Some(pr) = picked_prof {
-                    self.set_mode("curve", None, Some(pr));
-                }
 
-                ui.add_space(20.0);
-                ui.label(RichText::new(l.t("手动定速", "Manual Duty")).size(13.0).color(p.text_secondary));
-                let mut fixed = self.cfg.fixed_duty;
-                let sl = ui.add(egui::Slider::new(&mut fixed, 0..=100).suffix("%"));
-                if sl.changed() {
-                    self.cfg.fixed_duty = fixed;
-                }
-                if sl.drag_stopped() || subtle_button(ui, p, l.t("应用", "Apply")).clicked() {
-                    self.set_mode("fixed", Some(self.cfg.fixed_duty), None);
-                }
-            });
-        });
-
-        ui.add_space(12.0);
-
-        full_card(ui, p, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(l.t("键盘背光亮度", "Keyboard Brightness")).size(14.0).strong().color(p.text_primary));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(RichText::new(format!("{}%", self.kb_slider)).size(14.0).strong().color(p.blue));
+                    if self.cfg_dirty {
+                        if primary_button(ui, p, l.t("保存生效", "Save & Apply")).clicked() {
+                            do_save_apply = true;
+                        }
+                    }
+                    if subtle_button(ui, p, l.t("高级编辑", "Details")).clicked() {
+                        goto_curves = true;
+                    }
                 });
             });
+
+            if let Some(m) = picked_mode { self.set_mode(m, None, None); }
+            if let Some(pr) = picked_prof { self.set_mode("curve", None, Some(pr)); }
+            if do_save_apply {
+                self.cfg.mode = "curve".into();
+                let msg = l.t("风扇曲线已保存并生效", "Fan curve saved and applied").to_string();
+                self.save_config(&msg);
+            }
+            if goto_curves { self.switch_tab(NavTab::CustomFan); }
+
             ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                let w = (ui.available_width() - 82.0).max(160.0);
-                ui.spacing_mut().slider_width = w;
-                let sl = ui.add(egui::Slider::new(&mut self.kb_slider, 0..=100).step_by(10.0).show_value(false));
-                let apply_kb = sl.drag_stopped() || (sl.changed() && !sl.dragged()) || subtle_button(ui, p, l.t("应用", "Apply")).clicked();
-                if apply_kb {
-                    let tok = read_token();
-                    match ipc_call(IpcRequest::SetKbLight { token: tok, percent: self.kb_slider }) {
-                        Ok(r) if r.ok => self.set_banner(match l {
-                            Lang::Zh => format!("键盘背光已调整至 {}%", self.kb_slider),
-                            Lang::En => format!("Keyboard brightness set to {}%", self.kb_slider),
-                        }),
-                        Ok(r) => self.set_banner(r.error),
-                        Err(e) => self.set_banner(e),
-                    }
-                }
-            });
+            self.draw_interactive_curve_canvas(ui, p, 218.0);
         });
 
-        ui.add_space(12.0);
+        ui.add_space(10.0);
 
+        // Row 3: Two Balanced Dashboard Modules (Left: Thermal Sensors + Sparklines | Right: Quick Controls & Battery)
         ui.columns(2, |cols| {
+            // Left: All 4 EC Thermal Sensors (2x2 clean grid) + live SOC & Fan sparklines
             full_card(&mut cols[0], p, |ui| {
-                ui.label(RichText::new(l.t("核心温度走势", "Temperature History")).size(13.0).strong().color(p.text_secondary));
-                ui.add_space(6.0);
-                draw_sparkline(ui, p, &self.temp_history, 25.0, 95.0, p.amber, "°C");
+                ui.label(RichText::new(l.t("传感器与实时走势", "Sensors & Trends")).size(13.5).strong().color(p.text_primary));
+                ui.add_space(8.0);
+                let sensors = self.snap.sensors.clone();
+                if !sensors.is_empty() {
+                    let cols_n = sensors.len().min(4).max(1);
+                    ui.columns(cols_n, |scols| {
+                        for (i, s) in sensors.iter().take(4).enumerate() {
+                            egui::Frame::new()
+                                .fill(p.subtle)
+                                .stroke(Stroke::new(1.0_f32, p.border_subtle))
+                                .corner_radius(CornerRadius::same(7))
+                                .inner_margin(egui::Margin::symmetric(8, 6))
+                                .show(&mut scols[i], |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.label(RichText::new(&s.name).size(10.5).color(p.text_muted));
+                                    ui.label(RichText::new(format!("{}°C", s.temp_c)).size(14.5).strong().color(p.text_primary));
+                                });
+                        }
+                    });
+                    ui.add_space(8.0);
+                }
+                ui.columns(2, |gcols| {
+                    draw_sparkline_h(&mut gcols[0], p, &self.temp_history, 25.0, 95.0, p.amber, "°C", 74.0);
+                    draw_sparkline_h(&mut gcols[1], p, &self.rpm_history, 0.0, 6500.0, p.blue, "RPM", 74.0);
+                });
             });
+
+            // Right: Quick Hardware Controls (Keyboard Brightness + Manual Fixed Duty + Battery Glance)
             full_card(&mut cols[1], p, |ui| {
-                ui.label(RichText::new(l.t("风扇转速走势", "Fan Speed History")).size(13.0).strong().color(p.text_secondary));
+                ui.label(RichText::new(l.t("快捷硬件控制", "Quick Controls")).size(13.5).strong().color(p.text_primary));
+                ui.add_space(8.0);
+
+                // Keyboard brightness
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(l.t("键盘背光", "Keyboard Light")).size(12.5).color(p.text_secondary));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(RichText::new(format!("{}%", self.kb_slider)).size(12.5).strong().color(p.blue));
+                    });
+                });
+                ui.horizontal(|ui| {
+                    let w = (ui.available_width() - 72.0).max(100.0);
+                    ui.spacing_mut().slider_width = w;
+                    let sl = ui.add(egui::Slider::new(&mut self.kb_slider, 0..=100).step_by(10.0).show_value(false));
+                    if sl.drag_stopped() || (sl.changed() && !sl.dragged()) || subtle_button(ui, p, l.t("应用", "Set")).clicked() {
+                        let tok = read_token();
+                        match ipc_call(IpcRequest::SetKbLight { token: tok, percent: self.kb_slider }) {
+                            Ok(r) if r.ok => self.set_banner(match l {
+                                Lang::Zh => format!("键盘背光已调整至 {}%", self.kb_slider),
+                                Lang::En => format!("Keyboard brightness set to {}%", self.kb_slider),
+                            }),
+                            Ok(r) => self.set_banner(r.error),
+                            Err(e) => self.set_banner(e),
+                        }
+                    }
+                });
+
                 ui.add_space(6.0);
-                draw_sparkline(ui, p, &self.rpm_history, 0.0, 6500.0, p.blue, "RPM");
-            });
-        });
+                // Manual fixed duty
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(l.t("手动定速", "Manual Duty")).size(12.5).color(p.text_secondary));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(RichText::new(format!("{}%", self.cfg.fixed_duty)).size(12.5).strong().color(p.violet));
+                    });
+                });
+                ui.horizontal(|ui| {
+                    let w = (ui.available_width() - 72.0).max(100.0);
+                    ui.spacing_mut().slider_width = w;
+                    let mut fixed = self.cfg.fixed_duty;
+                    let sl = ui.add(egui::Slider::new(&mut fixed, 0..=100).show_value(false));
+                    if sl.changed() { self.cfg.fixed_duty = fixed; }
+                    if sl.drag_stopped() || subtle_button(ui, p, l.t("定速", "Fix")).clicked() {
+                        self.set_mode("fixed", Some(self.cfg.fixed_duty), None);
+                    }
+                });
 
-        ui.add_space(12.0);
-
-        full_card(ui, p, |ui| {
-            ui.label(RichText::new(l.t("传感器读数", "Thermal Sensors")).size(13.5).strong().color(p.text_primary));
-            ui.add_space(8.0);
-            let n = self.snap.sensors.len().max(1);
-            ui.columns(n, |cols| {
-                for (i, s) in self.snap.sensors.iter().enumerate() {
+                ui.add_space(8.0);
+                // Battery glance bar
+                if let Some(ref b) = self.snap.battery {
+                    let b_txt = match l {
+                        Lang::Zh => format!("电池 {:.0}% · 健康 {:.0}% · {:+.1}W", b.charge_pct, b.health_pct, b.power_w),
+                        Lang::En => format!("Battery {:.0}% · Health {:.0}% · {:+.1}W", b.charge_pct, b.health_pct, b.power_w),
+                    };
                     egui::Frame::new()
                         .fill(p.subtle)
                         .stroke(Stroke::new(1.0_f32, p.border_subtle))
-                        .corner_radius(CornerRadius::same(8))
-                        .inner_margin(egui::Margin::symmetric(12, 8))
-                        .show(&mut cols[i], |ui| {
+                        .corner_radius(CornerRadius::same(7))
+                        .inner_margin(egui::Margin::symmetric(10, 6))
+                        .show(ui, |ui| {
                             ui.set_width(ui.available_width());
-                            ui.label(RichText::new(&s.name).size(11.5).color(p.text_muted));
-                            ui.add_space(2.0);
-                            ui.label(RichText::new(format!("{} °C", s.temp_c)).size(16.0).strong().color(p.text_primary));
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("●").color(if b.charging { p.green } else { p.amber }).size(9.0));
+                                ui.label(RichText::new(b_txt).size(11.5).color(p.text_secondary));
+                            });
                         });
                 }
             });
@@ -807,13 +845,14 @@ impl ChrultrabookApp {
                     .corner_radius(CornerRadius::same(8))
                     .inner_margin(egui::Margin::same(3))
                     .show(ui, |ui| {
-                        ui.horizontal(|ui| {
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 3.0;
                             for (sub, lbl) in [
                                 (FanSubTab::Curves, l.t("曲线编辑", "Curve")),
                                 (FanSubTab::Profiles, l.t("预设方案", "Profiles")),
                                 (FanSubTab::Tuning, l.t("高级参数", "Tuning")),
                             ] {
-                                if segmented_btn(ui, p, lbl, self.fan_subtab == sub).clicked() {
+                                if segmented_pill(ui, p, lbl, self.fan_subtab == sub, 72.0).clicked() {
                                     next_sub = Some(sub);
                                 }
                             }
@@ -890,7 +929,7 @@ impl ChrultrabookApp {
             ui.add_space(8.0);
             ui.label(RichText::new(l.t("拖动控制点即可调整温度与转速，红点为当前实时状态", "Drag points to adjust curve; red dot shows current operating point")).size(12.0).color(p.text_muted));
             ui.add_space(8.0);
-            self.draw_interactive_curve_canvas(ui, p);
+            self.draw_interactive_curve_canvas(ui, p, 240.0);
         });
 
         ui.add_space(12.0);
@@ -898,19 +937,25 @@ impl ChrultrabookApp {
             ui.label(RichText::new(l.t("节点数值微调", "Curve Points")).size(14.0).strong().color(p.text_primary));
             ui.add_space(8.0);
             let mut remove_idx: Option<usize> = None;
-            egui::Grid::new("curve_pts_grid").striped(true).spacing([20.0, 6.0]).show(ui, |ui| {
-                ui.label(RichText::new("#").color(p.text_muted));
-                ui.label(RichText::new(l.t("温度", "Temperature")).color(p.text_muted));
-                ui.label(RichText::new(l.t("占空比", "Duty")).color(p.text_muted));
-                ui.label("");
-                ui.end_row();
-                let len = self.cfg.curve.len();
+            let len = self.cfg.curve.len();
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(10.0, 8.0);
                 for (i, pt) in self.cfg.curve.iter_mut().enumerate() {
-                    ui.label(RichText::new(format!("{}", i + 1)).color(p.text_secondary));
-                    if ui.add(egui::DragValue::new(&mut pt.temp_c).range(25.0..=95.0).speed(0.5).suffix(" °C")).changed() { self.cfg_dirty = true; }
-                    if ui.add(egui::DragValue::new(&mut pt.duty).range(0..=100).speed(1).suffix(" %")).changed() { self.cfg_dirty = true; }
-                    if len > 2 && subtle_button(ui, p, l.t("移除", "Remove")).clicked() { remove_idx = Some(i); }
-                    ui.end_row();
+                    egui::Frame::new()
+                        .fill(p.subtle)
+                        .stroke(Stroke::new(1.0_f32, p.border_subtle))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(egui::Margin::symmetric(10, 6))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(format!("#{}", i + 1)).size(11.5).color(p.text_muted));
+                                if ui.add(egui::DragValue::new(&mut pt.temp_c).range(25.0..=95.0).speed(0.5).suffix("°C")).changed() { self.cfg_dirty = true; }
+                                if ui.add(egui::DragValue::new(&mut pt.duty).range(0..=100).speed(1).suffix("%")).changed() { self.cfg_dirty = true; }
+                                if len > 2 && ui.add(egui::Button::new(RichText::new("×").color(p.text_muted)).frame(false)).clicked() {
+                                    remove_idx = Some(i);
+                                }
+                            });
+                        });
                 }
             });
             if let Some(idx) = remove_idx {
@@ -1044,8 +1089,8 @@ impl ChrultrabookApp {
         });
     }
 
-    fn draw_interactive_curve_canvas(&mut self, ui: &mut egui::Ui, p: &Palette) {
-        let desired_size = Vec2::new(ui.available_width(), 240.0);
+    fn draw_interactive_curve_canvas(&mut self, ui: &mut egui::Ui, p: &Palette, height: f32) {
+        let desired_size = Vec2::new(ui.available_width(), height);
         let (rect, response) = ui.allocate_exact_size(desired_size, Sense::click_and_drag());
         let painter = ui.painter_at(rect);
 
@@ -1633,8 +1678,8 @@ fn segmented_btn(ui: &mut egui::Ui, p: &Palette, text: &str, active: bool) -> eg
     segmented_pill(ui, p, text, active, 64.0)
 }
 
-fn draw_sparkline(ui: &mut egui::Ui, p: &Palette, data: &VecDeque<f32>, min_v: f32, max_v: f32, col: Color32, unit: &str) {
-    let size = Vec2::new(ui.available_width(), 92.0);
+fn draw_sparkline_h(ui: &mut egui::Ui, p: &Palette, data: &VecDeque<f32>, min_v: f32, max_v: f32, col: Color32, unit: &str, h: f32) {
+    let size = Vec2::new(ui.available_width(), h);
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, CornerRadius::same(8), p.canvas);
