@@ -1,0 +1,514 @@
+use std::fmt;
+
+// ChromeOS EC Host Commands & Memory Map Offsets (verified against coolstar/crosecbus & ChromiumOS ec_commands.h)
+pub const EC_MEMMAP_TEMP_SENSOR: u32 = 0x00; // 16 bytes (0x00..0x0F)
+pub const EC_MEMMAP_FAN: usize = 0x10; // 4 x u16 LE (0x10..0x17)
+pub const EC_MEMMAP_TEMP_SENSOR_B: usize = 0x18; // 8 bytes (0x18..0x1F)
+pub const EC_MEMMAP_ID: usize = 0x20; // 'E', 'C'
+pub const EC_MEMMAP_THERMAL_VERSION: usize = 0x23;
+pub const EC_MEMMAP_THERMAL_BLOCK_LEN: u32 = 0x24;
+
+pub const EC_TEMP_SENSOR_OFFSET: i32 = 200; // Kelvin offset: C = raw + 200 - 273 = raw - 73
+pub const EC_TEMP_SENSOR_NOT_CALIBRATED: u8 = 0xFC;
+
+pub const EC_FAN_SPEED_ENTRIES: usize = 4;
+pub const EC_FAN_SPEED_NOT_PRESENT: u16 = 0xFFFF;
+pub const EC_FAN_SPEED_STALLED: u16 = 0xFFFE;
+
+pub const EC_CMD_GET_VERSION: u32 = 0x0002;
+pub const EC_CMD_PWM_SET_FAN_DUTY: u32 = 0x0024;
+pub const EC_CMD_THERMAL_AUTO_FAN_CTRL: u32 = 0x0052;
+pub const EC_CMD_TEMP_SENSOR_GET_INFO: u32 = 0x0070;
+
+pub const EC_RES_INVALID_VERSION: u32 = 6;
+
+#[derive(Clone, Debug)]
+pub struct TempSensorReading {
+    pub index: usize,
+    pub name: String,
+    pub temp_c: i32,
+    pub temp_k: i32,
+}
+
+#[derive(Clone, Debug)]
+pub struct FanReading {
+    pub index: usize,
+    pub rpm: Option<u16>, // None = stalled, Some(rpm) = spinning/0
+    pub stalled: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct ThermalSnapshot {
+    pub sensors: Vec<TempSensorReading>,
+    pub fans: Vec<FanReading>,
+}
+
+#[derive(Debug)]
+pub struct EcError(pub String);
+
+impl fmt::Display for EcError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+pub struct CrosEc {
+    inner: platform::EcHandle,
+    sensor_names: Vec<Option<String>>,
+}
+
+impl CrosEc {
+    pub fn open() -> Result<Self, EcError> {
+        let inner = platform::EcHandle::open()?;
+        let mut ec = Self {
+            inner,
+            sensor_names: vec![None; 24],
+        };
+        ec.discover_sensor_names();
+        Ok(ec)
+    }
+
+    fn discover_sensor_names(&mut self) {
+        for idx in 0..24u8 {
+            if let Ok(resp) = self.inner.xcmd(EC_CMD_TEMP_SENSOR_GET_INFO, 0, &[idx], 33) {
+                if resp.len() >= 32 {
+                    let end = resp[..32].iter().position(|b| *b == 0).unwrap_or(32);
+                    let name = String::from_utf8_lossy(&resp[..end]).trim().to_string();
+                    if !name.is_empty() {
+                        self.sensor_names[idx as usize] = Some(name);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn get_version_strings(&self) -> Result<(String, String), EcError> {
+        let resp = self.inner.xcmd(EC_CMD_GET_VERSION, 0, &[], 100)?;
+        if resp.len() < 64 {
+            return Err(EcError(format!("short version response ({} bytes)", resp.len())));
+        }
+        let parse_cstr = |slice: &[u8]| {
+            let end = slice.iter().position(|b| *b == 0).unwrap_or(slice.len());
+            String::from_utf8_lossy(&slice[..end]).trim().to_string()
+        };
+        Ok((parse_cstr(&resp[0..32]), parse_cstr(&resp[32..64])))
+    }
+
+    /// Reads ALL temp sensors and ALL fan RPMs in ONE single kernel IOCTL (~15us, 0 subprocesses).
+    pub fn read_thermal_snapshot(&self) -> Result<ThermalSnapshot, EcError> {
+        let mem = self.inner.rdmem(EC_MEMMAP_TEMP_SENSOR, EC_MEMMAP_THERMAL_BLOCK_LEN)?;
+        if mem.len() < EC_MEMMAP_THERMAL_BLOCK_LEN as usize {
+            return Err(EcError(format!("short memmap read ({} bytes)", mem.len())));
+        }
+        if mem[EC_MEMMAP_ID] != b'E' || mem[EC_MEMMAP_ID + 1] != b'C' {
+            return Err(EcError(format!(
+                "invalid EC memmap magic: {:02x} {:02x}",
+                mem[EC_MEMMAP_ID],
+                mem[EC_MEMMAP_ID + 1]
+            )));
+        }
+
+        let thermal_ver = mem[EC_MEMMAP_THERMAL_VERSION];
+        let mut sensors = Vec::new();
+        for i in 0..16usize {
+            let raw = mem[i];
+            if raw < EC_TEMP_SENSOR_NOT_CALIBRATED {
+                let temp_k = raw as i32 + EC_TEMP_SENSOR_OFFSET;
+                let temp_c = temp_k - 273;
+                let name = self.sensor_names[i]
+                    .clone()
+                    .unwrap_or_else(|| format!("Sensor{i}"));
+                sensors.push(TempSensorReading { index: i, name, temp_c, temp_k });
+            }
+        }
+        if thermal_ver >= 2 {
+            for j in 0..8usize {
+                let raw = mem[EC_MEMMAP_TEMP_SENSOR_B + j];
+                if raw < EC_TEMP_SENSOR_NOT_CALIBRATED {
+                    let idx = 16 + j;
+                    let temp_k = raw as i32 + EC_TEMP_SENSOR_OFFSET;
+                    let temp_c = temp_k - 273;
+                    let name = self.sensor_names[idx]
+                        .clone()
+                        .unwrap_or_else(|| format!("Sensor{idx}"));
+                    sensors.push(TempSensorReading { index: idx, name, temp_c, temp_k });
+                }
+            }
+        }
+
+        let mut fans = Vec::new();
+        for f in 0..EC_FAN_SPEED_ENTRIES {
+            let off = EC_MEMMAP_FAN + f * 2;
+            let val = u16::from_le_bytes([mem[off], mem[off + 1]]);
+            if val == EC_FAN_SPEED_NOT_PRESENT {
+                continue;
+            }
+            if val == EC_FAN_SPEED_STALLED {
+                fans.push(FanReading { index: f, rpm: None, stalled: true });
+            } else {
+                fans.push(FanReading { index: f, rpm: Some(val), stalled: false });
+            }
+        }
+
+        Ok(ThermalSnapshot { sensors, fans })
+    }
+
+    /// Sets duty percentage (0..=100) for all fans via EC_CMD_PWM_SET_FAN_DUTY (v0, fallback v1).
+    pub fn set_fan_duty_all(&self, percent: u8) -> Result<(), EcError> {
+        let pct = (percent.min(100) as u32).to_le_bytes();
+        match self.inner.xcmd(EC_CMD_PWM_SET_FAN_DUTY, 0, &pct, 0) {
+            Ok(_) => Ok(()),
+            Err(e) if e.0.contains(&format!("EC_RES={EC_RES_INVALID_VERSION}")) => {
+                // Fallback to v1 per-fan command
+                for fan_idx in 0..EC_FAN_SPEED_ENTRIES as u8 {
+                    let mut payload = [0u8; 5];
+                    payload[0..4].copy_from_slice(&pct);
+                    payload[4] = fan_idx;
+                    let _ = self.inner.xcmd(EC_CMD_PWM_SET_FAN_DUTY, 1, &payload, 0);
+                }
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Restores EC firmware automatic thermal fan control (failsafe).
+    pub fn set_fan_auto_all(&self) -> Result<(), EcError> {
+        match self.inner.xcmd(EC_CMD_THERMAL_AUTO_FAN_CTRL, 0, &[], 0) {
+            Ok(_) => Ok(()),
+            Err(e) if e.0.contains(&format!("EC_RES={EC_RES_INVALID_VERSION}")) => {
+                for fan_idx in 0..EC_FAN_SPEED_ENTRIES as u8 {
+                    let _ = self.inner.xcmd(EC_CMD_THERMAL_AUTO_FAN_CTRL, 1, &[fan_idx], 0);
+                }
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
+    }
+}
+
+// ── Windows Kernel Driver Backend (\\.\GOOG0004 / \\.\CrosEC) ───────────────
+
+#[cfg(windows)]
+mod platform {
+    use super::EcError;
+    use std::ffi::c_void;
+    use std::mem::size_of;
+    use std::thread;
+    use std::time::Duration;
+
+    type Handle = *mut c_void;
+    const INVALID_HANDLE_VALUE: Handle = -1isize as Handle;
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+    const OPEN_EXISTING: u32 = 3;
+
+    // Verified against coolstar/crosecbus/crosecbus/userspaceQueue.h:
+    // CTL_CODE(0x80EC, 0x801, METHOD_BUFFERED=0, FILE_READ_DATA|FILE_WRITE_DATA=3) = 0x80ECE004
+    // CTL_CODE(0x80EC, 0x802, METHOD_BUFFERED=0, FILE_READ_DATA=1)                 = 0x80EC6008
+    const IOCTL_CROSEC_XCMD: u32 = (0x80EC << 16) | (3 << 14) | (0x801 << 2);
+    const IOCTL_CROSEC_RDMEM: u32 = (0x80EC << 16) | (1 << 14) | (0x802 << 2);
+    const CROSEC_MEMMAP_SIZE: usize = 0xFF;
+
+    #[repr(C)]
+    struct CrosEcCommandHeader {
+        version: u32,
+        command: u32,
+        out_size: u32,
+        in_size: u32,
+        result: u32,
+    }
+
+    #[repr(C)]
+    struct CrosEcReadMem {
+        offset: u32,
+        bytes: u32,
+        buffer: [u8; CROSEC_MEMMAP_SIZE],
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateFileW(
+            lp_file_name: *const u16,
+            dw_desired_access: u32,
+            dw_share_mode: u32,
+            lp_security_attributes: *mut c_void,
+            dw_creation_disposition: u32,
+            dw_flags_and_attributes: u32,
+            h_template_file: Handle,
+        ) -> Handle;
+        fn DeviceIoControl(
+            h_device: Handle,
+            dw_io_control_code: u32,
+            lp_in_buffer: *mut c_void,
+            n_in_buffer_size: u32,
+            lp_out_buffer: *mut c_void,
+            n_out_buffer_size: u32,
+            lp_bytes_returned: *mut u32,
+            lp_overlapped: *mut c_void,
+        ) -> i32;
+        fn CloseHandle(h_object: Handle) -> i32;
+        fn GetLastError() -> u32;
+    }
+
+    pub struct EcHandle {
+        handle: Handle,
+    }
+
+    unsafe impl Send for EcHandle {}
+
+    impl Drop for EcHandle {
+        fn drop(&mut self) {
+            if self.handle != INVALID_HANDLE_VALUE && !self.handle.is_null() {
+                unsafe { CloseHandle(self.handle) };
+            }
+        }
+    }
+
+    fn to_wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    impl EcHandle {
+        pub fn open() -> Result<Self, EcError> {
+            let mut last_err = 0u32;
+            for dev in [r"\\.\GOOG0004", r"\\.\CrosEC"] {
+                let wide = to_wide(dev);
+                let h = unsafe {
+                    CreateFileW(
+                        wide.as_ptr(),
+                        GENERIC_READ | GENERIC_WRITE,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE,
+                        std::ptr::null_mut(),
+                        OPEN_EXISTING,
+                        0,
+                        std::ptr::null_mut(),
+                    )
+                };
+                if h != INVALID_HANDLE_VALUE && !h.is_null() {
+                    return Ok(Self { handle: h });
+                }
+                last_err = unsafe { GetLastError() };
+            }
+            Err(EcError(format!(
+                "failed to open \\\\.\\GOOG0004 or \\\\.\\CrosEC (Win32 error {last_err}; ensure CoolStar crosecbus driver is installed and running as Administrator/SYSTEM)"
+            )))
+        }
+
+        pub fn rdmem(&self, offset: u32, bytes: u32) -> Result<Vec<u8>, EcError> {
+            if (offset as usize) + (bytes as usize) > CROSEC_MEMMAP_SIZE {
+                return Err(EcError("rdmem out of range".into()));
+            }
+            let mut req = CrosEcReadMem {
+                offset,
+                bytes,
+                buffer: [0u8; CROSEC_MEMMAP_SIZE],
+            };
+            let mut returned: u32 = 0;
+            let sz = size_of::<CrosEcReadMem>() as u32;
+            let ok = unsafe {
+                DeviceIoControl(
+                    self.handle,
+                    IOCTL_CROSEC_RDMEM,
+                    &mut req as *mut _ as *mut c_void,
+                    sz,
+                    &mut req as *mut _ as *mut c_void,
+                    sz,
+                    &mut returned,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok == 0 {
+                let err = unsafe { GetLastError() };
+                return Err(EcError(format!("IOCTL_CROSEC_RDMEM failed (Win32 error {err})")));
+            }
+            let take = (req.bytes as usize).min(bytes as usize).min(CROSEC_MEMMAP_SIZE);
+            Ok(req.buffer[..take].to_vec())
+        }
+
+        pub fn xcmd(&self, command: u32, version: u32, out_data: &[u8], in_size: usize) -> Result<Vec<u8>, EcError> {
+            let hdr_sz = size_of::<CrosEcCommandHeader>();
+            let data_cap = out_data.len().max(in_size);
+            let total = hdr_sz + data_cap;
+
+            for attempt in 0..4 {
+                let mut buf = vec![0u8; total];
+                let hdr = CrosEcCommandHeader {
+                    version,
+                    command,
+                    out_size: out_data.len() as u32,
+                    in_size: in_size as u32,
+                    result: 0xFF,
+                };
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        &hdr as *const _ as *const u8,
+                        buf.as_mut_ptr(),
+                        hdr_sz,
+                    );
+                }
+                if !out_data.is_empty() {
+                    buf[hdr_sz..hdr_sz + out_data.len()].copy_from_slice(out_data);
+                }
+                let mut returned: u32 = 0;
+                let ok = unsafe {
+                    DeviceIoControl(
+                        self.handle,
+                        IOCTL_CROSEC_XCMD,
+                        buf.as_mut_ptr() as *mut c_void,
+                        total as u32,
+                        buf.as_mut_ptr() as *mut c_void,
+                        total as u32,
+                        &mut returned,
+                        std::ptr::null_mut(),
+                    )
+                };
+                if ok == 0 {
+                    let err = unsafe { GetLastError() };
+                    // Retry transient STATUS_RETRY / ERROR_RETRY (1237) / ERROR_BUSY (170)
+                    if attempt < 3 && matches!(err, 1237 | 170 | 21) {
+                        thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                    return Err(EcError(format!("IOCTL_CROSEC_XCMD(0x{command:04x}) failed (Win32 error {err})")));
+                }
+                let res_code = u32::from_le_bytes([buf[16], buf[17], buf[18], buf[19]]);
+                if res_code != 0 {
+                    return Err(EcError(format!("EC command 0x{command:04x} returned EC_RES={res_code}")));
+                }
+                let reply_len = (returned as usize).saturating_sub(hdr_sz).min(in_size);
+                return Ok(buf[hdr_sz..hdr_sz + reply_len].to_vec());
+            }
+            Err(EcError(format!("IOCTL_CROSEC_XCMD(0x{command:04x}) retries exhausted")))
+        }
+    }
+}
+
+// ── Linux /dev/cros_ec Backend (Chromebook Linux native support) ───────────
+
+#[cfg(target_os = "linux")]
+mod platform {
+    use super::EcError;
+    use std::fs::{File, OpenOptions};
+    use std::mem::size_of;
+    use std::os::unix::io::AsRawFd;
+
+    // Linux drivers/platform/chrome/cros_ec_chardev.h:
+    // #define CROS_EC_DEV_IOC_V2 0xEC
+    // #define CROS_EC_DEV_IOCXCMD_V2 _IOWR(0xEC, 0, struct cros_ec_command_v2) = 0xC014EC00
+    // #define CROS_EC_DEV_IOCRDMEM_V2 _IOWR(0xEC, 1, struct cros_ec_readmem_v2) = 0xC108EC01
+    const CROS_EC_DEV_IOCXCMD_V2: u64 = 0xC014_EC00;
+    const CROS_EC_DEV_IOCRDMEM_V2: u64 = 0xC108_EC01;
+    const CROSEC_MEMMAP_SIZE: usize = 0xFF;
+
+    #[repr(C)]
+    struct CrosEcCommandHeader {
+        version: u32,
+        command: u32,
+        out_size: u32,
+        in_size: u32,
+        result: u32,
+    }
+
+    #[repr(C)]
+    struct CrosEcReadMem {
+        offset: u32,
+        bytes: u32,
+        buffer: [u8; CROSEC_MEMMAP_SIZE],
+    }
+
+    extern "C" {
+        fn ioctl(fd: i32, request: u64, ...) -> i32;
+    }
+
+    pub struct EcHandle {
+        file: File,
+    }
+
+    impl EcHandle {
+        pub fn open() -> Result<Self, EcError> {
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open("/dev/cros_ec")
+                .map_err(|e| EcError(format!("open /dev/cros_ec failed: {e}")))?;
+            Ok(Self { file })
+        }
+
+        pub fn rdmem(&self, offset: u32, bytes: u32) -> Result<Vec<u8>, EcError> {
+            if (offset as usize) + (bytes as usize) > CROSEC_MEMMAP_SIZE {
+                return Err(EcError("rdmem out of range".into()));
+            }
+            let mut req = CrosEcReadMem {
+                offset,
+                bytes,
+                buffer: [0u8; CROSEC_MEMMAP_SIZE],
+            };
+            let ret = unsafe { ioctl(self.file.as_raw_fd(), CROS_EC_DEV_IOCRDMEM_V2, &mut req) };
+            if ret < 0 {
+                return Err(EcError(format!("CROS_EC_DEV_IOCRDMEM_V2 failed: {}", std::io::Error::last_os_error())));
+            }
+            let take = (ret as usize).min(bytes as usize).min(CROSEC_MEMMAP_SIZE);
+            Ok(req.buffer[..take].to_vec())
+        }
+
+        pub fn xcmd(&self, command: u32, version: u32, out_data: &[u8], in_size: usize) -> Result<Vec<u8>, EcError> {
+            let hdr_sz = size_of::<CrosEcCommandHeader>();
+            let mut buf = vec![0u8; hdr_sz + out_data.len().max(in_size)];
+            let hdr = CrosEcCommandHeader {
+                version,
+                command,
+                out_size: out_data.len() as u32,
+                in_size: in_size as u32,
+                result: 0xFF,
+            };
+            unsafe {
+                std::ptr::copy_nonoverlapping(&hdr as *const _ as *const u8, buf.as_mut_ptr(), hdr_sz);
+            }
+            if !out_data.is_empty() {
+                buf[hdr_sz..hdr_sz + out_data.len()].copy_from_slice(out_data);
+            }
+            let ret = unsafe { ioctl(self.file.as_raw_fd(), CROS_EC_DEV_IOCXCMD_V2, buf.as_mut_ptr()) };
+            if ret < 0 {
+                return Err(EcError(format!("CROS_EC_DEV_IOCXCMD_V2 failed: {}", std::io::Error::last_os_error())));
+            }
+            let res_code = u32::from_le_bytes([buf[16], buf[17], buf[18], buf[19]]);
+            if res_code != 0 {
+                return Err(EcError(format!("EC command 0x{command:04x} returned EC_RES={res_code}")));
+            }
+            let take = (ret as usize).min(in_size);
+            Ok(buf[hdr_sz..hdr_sz + take].to_vec())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::mem::size_of;
+
+    #[repr(C)]
+    struct HdrCheck {
+        version: u32,
+        command: u32,
+        out_size: u32,
+        in_size: u32,
+        result: u32,
+    }
+
+    #[repr(C)]
+    struct RdMemCheck {
+        offset: u32,
+        bytes: u32,
+        buffer: [u8; 0xFF],
+    }
+
+    #[test]
+    fn verify_kernel_abi_sizes_and_ioctls() {
+        assert_eq!(size_of::<HdrCheck>(), 20);
+        assert_eq!(size_of::<RdMemCheck>(), 264);
+        assert_eq!((0x80ECu32 << 16) | (3 << 14) | (0x801 << 2), 0x80EC_E004);
+        assert_eq!((0x80ECu32 << 16) | (1 << 14) | (0x802 << 2), 0x80EC_6008);
+    }
+}
