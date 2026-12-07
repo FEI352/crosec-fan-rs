@@ -85,6 +85,16 @@ pub struct Config {
     pub curve: Vec<CurvePoint>,
     /// Saved named profiles
     pub profiles: Vec<FanProfile>,
+    /// Persistent keyboard backlight percentage (0..=100) enforced by CrosEcFan when locked
+    pub keyboard_backlight: Option<u8>,
+    /// Continuously re-assert `keyboard_backlight` across idle/sleep/resume & crosecservice overrides
+    pub keyboard_backlight_lock: bool,
+    /// Auto-heal Chrome EC 150mA USB-C PD input-current collapse & EC_PROCHOT_IN_L hardware throttle
+    pub prochot_guard_enabled: bool,
+    /// Input current threshold (mA) below which PROCHOT guard triggers when AC + PD >= 1500mA
+    pub prochot_min_input_ma: u32,
+    /// Target safe input current limit (mA) written on heal (clamped below negotiated PD max)
+    pub prochot_restore_ma: u32,
 }
 
 impl Default for Config {
@@ -106,6 +116,11 @@ impl Default for Config {
             sensors: vec!["SOC".into()],
             curve,
             profiles,
+            keyboard_backlight: None,
+            keyboard_backlight_lock: true,
+            prochot_guard_enabled: true,
+            prochot_min_input_ma: 1000,
+            prochot_restore_ma: 2850,
         }
     }
 }

@@ -26,8 +26,17 @@ pub const EC_CMD_PWM_SET_KEYBOARD_BACKLIGHT: u32 = 0x0023;
 pub const EC_CMD_PWM_SET_FAN_DUTY: u32 = 0x0024;
 pub const EC_CMD_THERMAL_AUTO_FAN_CTRL: u32 = 0x0052;
 pub const EC_CMD_TEMP_SENSOR_GET_INFO: u32 = 0x0070;
+pub const EC_CMD_GPIO_GET: u32 = 0x0093;
 pub const EC_CMD_CHARGE_CONTROL: u32 = 0x0096;
+pub const EC_CMD_CHARGE_STATE: u32 = 0x00A0;
 pub const EC_CMD_CHARGE_CURRENT_LIMIT: u32 = 0x00A1;
+pub const EC_CMD_USB_PD_POWER_INFO: u32 = 0x0103;
+
+pub const CHARGE_STATE_CMD_GET_STATE: u8 = 0;
+pub const CHARGE_STATE_CMD_GET_PARAM: u8 = 1;
+pub const CHARGE_STATE_CMD_SET_PARAM: u8 = 2;
+pub const CS_PARAM_CHG_INPUT_CURRENT: u32 = 2;
+pub const PD_POWER_CHARGING_PORT: u8 = 0xFF;
 
 pub const EC_RES_INVALID_VERSION: u32 = 6;
 
@@ -88,6 +97,20 @@ pub struct ChargeControlState {
     pub mode: String, // "normal" | "idle" | "discharge"
     pub lower_soc: i8,
     pub upper_soc: i8,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct ChargerPowerInfo {
+    pub supported: bool,
+    pub ac: bool,
+    pub chg_voltage_mv: i32,
+    pub chg_current_ma: i32,
+    pub input_current_ma: i32,
+    pub pd_voltage_mv: u16,
+    pub pd_current_max_ma: u16,
+    pub pd_max_power_mw: u32,
+    /// Some(true) when active-low EC_PROCHOT_IN_L == 0 (hardware PROCHOT asserted)
+    pub prochot_asserted: Option<bool>,
 }
 
 #[derive(Debug)]
@@ -332,6 +355,98 @@ impl CrosEc {
     pub fn set_charge_current_limit(&self, ma: u32) -> Result<(), EcError> {
         self.inner.xcmd(EC_CMD_CHARGE_CURRENT_LIMIT, 0, &ma.to_le_bytes(), 0)?;
         Ok(())
+    }
+
+    /// EC_CMD_CHARGE_STATE (0x00A0) GET_STATE -> (ac, chg_voltage_mv, chg_current_ma, chg_input_current_ma, soc)
+    pub fn get_charge_state(&self) -> Result<(bool, i32, i32, i32, i32), EcError> {
+        // struct ec_params_charge_state is __ec_todo_packed (9 bytes: u8 cmd + u32 param + u32 value)
+        let req = [CHARGE_STATE_CMD_GET_STATE, 0, 0, 0, 0, 0, 0, 0, 0];
+        let resp = self.inner.xcmd(EC_CMD_CHARGE_STATE, 0, &req, 20)?;
+        if resp.len() < 20 {
+            return Err(EcError(format!("short charge_state response ({} bytes)", resp.len())));
+        }
+        let i32_at = |off: usize| i32::from_le_bytes([resp[off], resp[off + 1], resp[off + 2], resp[off + 3]]);
+        Ok((i32_at(0) != 0, i32_at(4), i32_at(8), i32_at(12), i32_at(16)))
+    }
+
+    /// EC_CMD_CHARGE_STATE (0x00A0) SET_PARAM(CS_PARAM_CHG_INPUT_CURRENT = 2, ma)
+    pub fn set_input_current_limit(&self, ma: u32) -> Result<(), EcError> {
+        let mut req = [0u8; 9];
+        req[0] = CHARGE_STATE_CMD_SET_PARAM;
+        req[1..5].copy_from_slice(&CS_PARAM_CHG_INPUT_CURRENT.to_le_bytes());
+        req[5..9].copy_from_slice(&ma.to_le_bytes());
+        self.inner.xcmd(EC_CMD_CHARGE_STATE, 0, &req, 0)?;
+        Ok(())
+    }
+
+    /// EC_CMD_USB_PD_POWER_INFO (0x0103) -> (role, voltage_max_mv, current_max_ma, max_power_mw)
+    pub fn get_pd_power_info(&self, port: u8) -> Result<(u8, u16, u16, u32), EcError> {
+        let resp = self.inner.xcmd(EC_CMD_USB_PD_POWER_INFO, 0, &[port], 16)?;
+        if resp.len() < 16 {
+            return Err(EcError(format!("short usb_pd_power_info response ({} bytes)", resp.len())));
+        }
+        let role = resp[0];
+        let voltage_max = u16::from_le_bytes([resp[4], resp[5]]);
+        let current_max = u16::from_le_bytes([resp[8], resp[9]]);
+        let max_power = u32::from_le_bytes([resp[12], resp[13], resp[14], resp[15]]);
+        Ok((role, voltage_max, current_max, max_power))
+    }
+
+    /// EC_CMD_GPIO_GET (0x0093) by exact GPIO name (tries v1 EC_GPIO_GET_BY_NAME, then v0)
+    pub fn get_gpio_by_name(&self, name: &str) -> Option<u8> {
+        let nb = name.as_bytes();
+        let copy_len = nb.len().min(31);
+        let mut req_v1 = [0u8; 33];
+        req_v1[0] = 0; // EC_GPIO_GET_BY_NAME
+        req_v1[1..1 + copy_len].copy_from_slice(&nb[..copy_len]);
+        if let Ok(resp) = self.inner.xcmd(EC_CMD_GPIO_GET, 1, &req_v1, 1) {
+            if !resp.is_empty() {
+                return Some(resp[0]);
+            }
+        }
+        let mut req_v0 = [0u8; 32];
+        req_v0[..copy_len].copy_from_slice(&nb[..copy_len]);
+        if let Ok(resp) = self.inner.xcmd(EC_CMD_GPIO_GET, 0, &req_v0, 1) {
+            if !resp.is_empty() {
+                return Some(resp[0]);
+            }
+        }
+        None
+    }
+
+    pub fn read_charger_power_info(&self) -> ChargerPowerInfo {
+        let mut info = ChargerPowerInfo::default();
+        if let Ok((ac, chg_v, chg_i, in_i, _soc)) = self.get_charge_state() {
+            info.supported = true;
+            info.ac = ac;
+            info.chg_voltage_mv = chg_v;
+            info.chg_current_ma = chg_i;
+            info.input_current_ma = in_i;
+        }
+        if info.ac {
+            // Query active PD charging port (0xFF), fallback to scanning ports 0..=2 for SINK (role == 2)
+            let pd = self
+                .get_pd_power_info(PD_POWER_CHARGING_PORT)
+                .ok()
+                .filter(|(role, _, cmax, _)| *role == 2 && *cmax > 0)
+                .or_else(|| {
+                    (0u8..=2)
+                        .filter_map(|p| self.get_pd_power_info(p).ok())
+                        .find(|(role, _, cmax, _)| *role == 2 && *cmax > 0)
+                });
+            if let Some((_, vmax, cmax, pmax)) = pd {
+                info.pd_voltage_mv = vmax;
+                info.pd_current_max_ma = cmax;
+                info.pd_max_power_mw = pmax;
+            }
+            // Active-low EC_PROCHOT_IN_L: 0 = charger/VRM asserting PROCHOT, 1 = healthy
+            if let Some(val) = self.get_gpio_by_name("EC_PROCHOT_IN_L") {
+                info.prochot_asserted = Some(val == 0);
+            }
+        } else if info.supported {
+            info.prochot_asserted = Some(false);
+        }
+        info
     }
 
     pub fn set_fan_duty_all(&self, percent: u8) -> Result<(), EcError> {
@@ -668,5 +783,13 @@ mod tests {
         assert_eq!(size_of::<RdMemCheck>(), 264);
         assert_eq!((0x80ECu32 << 16) | (3 << 14) | (0x801 << 2), 0x80EC_E004);
         assert_eq!((0x80ECu32 << 16) | (1 << 14) | (0x802 << 2), 0x80EC_6008);
+        assert_eq!(super::EC_CMD_GPIO_GET, 0x0093);
+        assert_eq!(super::EC_CMD_CHARGE_STATE, 0x00A0);
+        assert_eq!(super::EC_CMD_USB_PD_POWER_INFO, 0x0103);
+        let mut req = [0u8; 9];
+        req[0] = super::CHARGE_STATE_CMD_SET_PARAM;
+        req[1..5].copy_from_slice(&super::CS_PARAM_CHG_INPUT_CURRENT.to_le_bytes());
+        req[5..9].copy_from_slice(&2850u32.to_le_bytes());
+        assert_eq!(req, [2, 2, 0, 0, 0, 0x22, 0x0B, 0, 0]);
     }
 }

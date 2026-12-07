@@ -9,8 +9,9 @@ use std::collections::VecDeque;
 use std::env;
 use std::fs;
 use std::process::Command;
-use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::{Duration, Instant};
 use tray::{app_icon_rgba_128, TrayController, APP_WINDOW_TITLE, ICON_128_RGBA};
 
@@ -215,8 +216,8 @@ const DIAG_ITEMS: &[(&str, &str, &str)] = &[
     ("Power Delivery Log", "USB-PD 供电日志", "Power Delivery Log"),
 ];
 
-const TAB_ANIM_SEC: f32 = 0.24;
-const SUBTAB_ANIM_SEC: f32 = 0.20;
+const TAB_ANIM_SEC: f32 = 0.09;
+const SUBTAB_ANIM_SEC: f32 = 0.08;
 
 fn ease_out_cubic(t: f32) -> f32 {
     let c = t.clamp(0.0, 1.0);
@@ -229,6 +230,62 @@ fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
     Color32::from_rgba_unmultiplied(mix(a.r(), b.r()), mix(a.g(), b.g()), mix(a.b(), b.b()), mix(a.a(), b.a()))
 }
 
+struct PollOutcome {
+    system_dark: bool,
+    result: Result<crosec_fan::ipc::IpcResponse, String>,
+}
+
+struct BgPoller {
+    latest: Arc<Mutex<Option<PollOutcome>>>,
+    poll_now: Arc<AtomicBool>,
+}
+
+impl BgPoller {
+    fn start(ctx: egui::Context, visible: Arc<AtomicBool>, stop: Arc<AtomicBool>) -> Self {
+        let latest: Arc<Mutex<Option<PollOutcome>>> = Arc::new(Mutex::new(None));
+        let poll_now = Arc::new(AtomicBool::new(true));
+        let lat_c = latest.clone();
+        let now_c = poll_now.clone();
+        let vis_c = visible.clone();
+        let stop_c = stop.clone();
+        thread::spawn(move || {
+            let mut last_run = Instant::now() - Duration::from_secs(10);
+            while !stop_c.load(Ordering::Relaxed) {
+                let forced = now_c.swap(false, Ordering::SeqCst);
+                let is_vis = vis_c.load(Ordering::Relaxed);
+                let interval_ms = if is_vis { 1500 } else { 5000 };
+                if forced || last_run.elapsed() >= Duration::from_millis(interval_ms) {
+                    last_run = Instant::now();
+                    let system_dark = tray::platform::query_system_dark_mode();
+                    let tok = read_token();
+                    let result = ipc_call(IpcRequest::Snapshot { token: tok });
+                    if let Ok(mut g) = lat_c.lock() {
+                        *g = Some(PollOutcome { system_dark, result });
+                    }
+                    if is_vis || forced {
+                        ctx.request_repaint();
+                    }
+                }
+                for _ in 0..10 {
+                    if stop_c.load(Ordering::Relaxed) || now_c.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(25));
+                }
+            }
+        });
+        Self { latest, poll_now }
+    }
+
+    fn trigger(&self) {
+        self.poll_now.store(true, Ordering::SeqCst);
+    }
+
+    fn take(&self) -> Option<PollOutcome> {
+        self.latest.try_lock().ok().and_then(|mut g| g.take())
+    }
+}
+
 struct ChrultrabookApp {
     lang: Lang,
     theme_mode: ThemeMode,
@@ -236,7 +293,10 @@ struct ChrultrabookApp {
     loaded_font_names: Vec<String>,
     system_dark: bool,
     last_applied_dark: Option<bool>,
+    last_theme_t: f32,
+    last_viewport_size: Vec2,
     icons_applied: bool,
+    poller: BgPoller,
     tab: NavTab,
     tab_anim_start: Instant,
     tab_slide_dir: f32,
@@ -301,6 +361,12 @@ impl ChrultrabookApp {
         tray::platform::apply_win11_menu_theme(pref_u8);
         tray::platform::spawn_tray_thread(tray.clone(), cc.egui_ctx.clone());
 
+        let init_theme_t = if init_dark { 1.0 } else { 0.0 };
+        let poller = BgPoller::start(
+            cc.egui_ctx.clone(),
+            tray.window_visible.clone(),
+            tray.want_quit.clone(),
+        );
         let mut app = Self {
             lang,
             theme_mode,
@@ -308,7 +374,10 @@ impl ChrultrabookApp {
             loaded_font_names,
             system_dark,
             last_applied_dark: None,
+            last_theme_t: init_theme_t,
+            last_viewport_size: Vec2::ZERO,
             icons_applied: false,
+            poller,
             tab: NavTab::Home,
             tab_anim_start: Instant::now(),
             tab_slide_dir: 1.0,
@@ -483,16 +552,28 @@ impl ChrultrabookApp {
 
     fn poll_snapshot(&mut self) {
         self.last_poll = Instant::now();
-        // Zero-subprocess check of Windows AutoDarkMode state
-        self.system_dark = tray::platform::query_system_dark_mode();
-        let tok = read_token();
-        match ipc_call(IpcRequest::Snapshot { token: tok }) {
+        self.poller.trigger();
+    }
+
+    fn drain_bg_poll(&mut self) {
+        let Some(outcome) = self.poller.take() else { return; };
+        self.last_poll = Instant::now();
+        self.system_dark = outcome.system_dark;
+        match outcome.result {
             Ok(resp) if resp.ok => {
                 if let Some(snap) = resp.snapshot {
                     if !self.kb_synced {
-                        if let Some(kb) = snap.kblight_pct {
-                            self.kb_slider = kb;
-                            self.kb_synced = true;
+                        if snap.kb_locked {
+                            if let Some(t) = snap.kb_target {
+                                self.kb_slider = t;
+                                self.kb_synced = true;
+                            }
+                        }
+                        if !self.kb_synced {
+                            if let Some(kb) = snap.kblight_pct {
+                                self.kb_slider = kb;
+                                self.kb_synced = true;
+                            }
                         }
                     }
                     if !self.batt_synced && snap.charge_control.supported {
@@ -568,7 +649,7 @@ impl ChrultrabookApp {
         let nav_w = ui.available_width();
 
         let target_idx = self.tab as usize as f32;
-        let anim_idx = ui.ctx().animate_value_with_time(egui::Id::new("sidebar_active_pill"), target_idx, 0.22);
+        let anim_idx = ui.ctx().animate_value_with_time(egui::Id::new("sidebar_active_pill"), target_idx, 0.13);
         let pill_rect = Rect::from_min_size(
             Pos2::new(start_pos.x, start_pos.y + anim_idx * stride),
             Vec2::new(nav_w, item_h),
@@ -589,7 +670,7 @@ impl ChrultrabookApp {
             );
             let resp = ui.allocate_rect(rect, Sense::click());
             let active = self.tab == *t;
-            let hover_t = ui.ctx().animate_bool_with_time(egui::Id::new(("nav_hover", i)), resp.hovered() && !active, 0.14);
+            let hover_t = ui.ctx().animate_bool_with_time(egui::Id::new(("nav_hover", i)), resp.hovered() && !active, 0.08);
             if hover_t > 0.01 {
                 let hc = lerp_color(Color32::TRANSPARENT, p.hover, hover_t * 0.7);
                 ui.painter().rect_filled(rect, CornerRadius::same(8), hc);
@@ -780,11 +861,33 @@ impl ChrultrabookApp {
                 ui.label(RichText::new(l.t("快捷硬件控制", "Quick Controls")).size(13.5).strong().color(p.text_primary));
                 ui.add_space(8.0);
 
-                // Keyboard brightness
+                // Keyboard brightness + persistent anti-reset Lock toggle
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(l.t("键盘背光", "Keyboard Light")).size(12.5).color(p.text_secondary));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(RichText::new(format!("{}%", self.kb_slider)).size(12.5).strong().color(p.blue));
+                        ui.add_space(6.0);
+                        let mut lock_kb = self.cfg.keyboard_backlight_lock;
+                        let lock_lbl = RichText::new(l.t("锁定", "Lock")).size(11.0).color(if lock_kb { p.green } else { p.text_muted });
+                        if ui.checkbox(&mut lock_kb, lock_lbl).changed() {
+                            self.cfg.keyboard_backlight_lock = lock_kb;
+                            let tok = read_token();
+                            match ipc_call(IpcRequest::SetKbLight { token: tok, percent: self.kb_slider, lock: lock_kb }) {
+                                Ok(r) if r.ok => {
+                                    if let Some(c) = r.config { self.cfg = c; }
+                                    self.set_banner(if lock_kb {
+                                        match l {
+                                            Lang::Zh => format!("键盘背光已锁定在 {}%（防唤醒重亮）", self.kb_slider),
+                                            Lang::En => format!("Keyboard light locked at {}%", self.kb_slider),
+                                        }
+                                    } else {
+                                        l.t("已解除键盘背光锁定", "Keyboard light lock disabled").to_string()
+                                    });
+                                }
+                                Ok(r) => self.set_banner(r.error),
+                                Err(e) => self.set_banner(e),
+                            }
+                        }
                     });
                 });
                 ui.horizontal(|ui| {
@@ -793,11 +896,15 @@ impl ChrultrabookApp {
                     let sl = ui.add(egui::Slider::new(&mut self.kb_slider, 0..=100).step_by(10.0).show_value(false));
                     if sl.drag_stopped() || (sl.changed() && !sl.dragged()) || subtle_button(ui, p, l.t("应用", "Set")).clicked() {
                         let tok = read_token();
-                        match ipc_call(IpcRequest::SetKbLight { token: tok, percent: self.kb_slider }) {
-                            Ok(r) if r.ok => self.set_banner(match l {
-                                Lang::Zh => format!("键盘背光已调整至 {}%", self.kb_slider),
-                                Lang::En => format!("Keyboard brightness set to {}%", self.kb_slider),
-                            }),
+                        let lock_kb = self.cfg.keyboard_backlight_lock;
+                        match ipc_call(IpcRequest::SetKbLight { token: tok, percent: self.kb_slider, lock: lock_kb }) {
+                            Ok(r) if r.ok => {
+                                if let Some(c) = r.config { self.cfg = c; }
+                                self.set_banner(match l {
+                                    Lang::Zh => format!("键盘背光已设至 {}%{}", self.kb_slider, if lock_kb { "（已持久锁定）" } else { "" }),
+                                    Lang::En => format!("Keyboard brightness set to {}%{}", self.kb_slider, if lock_kb { " (locked)" } else { "" }),
+                                });
+                            }
                             Ok(r) => self.set_banner(r.error),
                             Err(e) => self.set_banner(e),
                         }
@@ -824,22 +931,38 @@ impl ChrultrabookApp {
                 });
 
                 ui.add_space(8.0);
-                // Battery glance bar
+                // Battery & USB-C PROCHOT glance bar
                 if let Some(ref b) = self.snap.battery {
-                    let b_txt = match l {
-                        Lang::Zh => format!("电池 {:.0}% · 健康 {:.0}% · {:+.1}W", b.charge_pct, b.health_pct, b.power_w),
-                        Lang::En => format!("Battery {:.0}% · Health {:.0}% · {:+.1}W", b.charge_pct, b.health_pct, b.power_w),
+                    let pwr = &self.snap.charger_power;
+                    let prochot_bad = pwr.prochot_asserted == Some(true)
+                        || (pwr.supported && pwr.ac && pwr.input_current_ma > 0 && (pwr.input_current_ma as u32) < self.cfg.prochot_min_input_ma);
+                    let b_txt = if prochot_bad {
+                        match l {
+                            Lang::Zh => format!("PROCHOT 限流告警 · 输入 {}mA · 电池 {:.0}%", pwr.input_current_ma, b.charge_pct),
+                            Lang::En => format!("PROCHOT Throttle · Input {}mA · Batt {:.0}%", pwr.input_current_ma, b.charge_pct),
+                        }
+                    } else if pwr.supported && pwr.ac {
+                        match l {
+                            Lang::Zh => format!("电池 {:.0}% · AC {}mA · {:+.1}W", b.charge_pct, pwr.input_current_ma, b.power_w),
+                            Lang::En => format!("Battery {:.0}% · AC {}mA · {:+.1}W", b.charge_pct, pwr.input_current_ma, b.power_w),
+                        }
+                    } else {
+                        match l {
+                            Lang::Zh => format!("电池 {:.0}% · 健康 {:.0}% · {:+.1}W", b.charge_pct, b.health_pct, b.power_w),
+                            Lang::En => format!("Battery {:.0}% · Health {:.0}% · {:+.1}W", b.charge_pct, b.health_pct, b.power_w),
+                        }
                     };
+                    let dot_col = if prochot_bad { p.rose } else if b.charging { p.green } else { p.amber };
                     egui::Frame::new()
                         .fill(p.subtle)
-                        .stroke(Stroke::new(1.0_f32, p.border_subtle))
+                        .stroke(Stroke::new(1.0_f32, if prochot_bad { p.rose } else { p.border_subtle }))
                         .corner_radius(CornerRadius::same(7))
                         .inner_margin(egui::Margin::symmetric(10, 6))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             ui.horizontal(|ui| {
-                                ui.label(RichText::new("●").color(if b.charging { p.green } else { p.amber }).size(9.0));
-                                ui.label(RichText::new(b_txt).size(11.5).color(p.text_secondary));
+                                ui.label(RichText::new("●").color(dot_col).size(9.0));
+                                ui.label(RichText::new(b_txt).size(11.5).color(if prochot_bad { p.rose } else { p.text_secondary }));
                             });
                         });
                 }
@@ -888,9 +1011,9 @@ impl ChrultrabookApp {
         }
 
         ui.scope(|ui| {
-            ui.multiply_opacity(sub_ease);
-            let slide = (1.0 - sub_ease) * 10.0;
-            if slide > 0.2 { ui.add_space(slide); }
+            if sub_t < 1.0 {
+                ui.multiply_opacity(0.65 + 0.35 * sub_ease);
+            }
             match self.fan_subtab {
                 FanSubTab::Curves => self.render_fan_curves_subtab(ui, p),
                 FanSubTab::Profiles => self.render_fan_profiles_subtab(ui, p),
@@ -1441,6 +1564,92 @@ impl ChrultrabookApp {
                 }
             });
         });
+
+        ui.add_space(12.0);
+        full_card(ui, p, |ui| {
+            let pwr = self.snap.charger_power.clone();
+            let prochot_bad = pwr.prochot_asserted == Some(true)
+                || (pwr.supported && pwr.ac && pwr.input_current_ma > 0 && (pwr.input_current_ma as u32) < self.cfg.prochot_min_input_ma);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(l.t("USB-C 限流与 PROCHOT 自动守护", "USB-C PD & PROCHOT Auto-Guard")).size(14.5).strong().color(p.text_primary));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let (badge, col) = if prochot_bad {
+                        (l.t("● PROCHOT 锁频告警", "● PROCHOT THROTTLED"), p.rose)
+                    } else if pwr.supported {
+                        (l.t("● 供电正常（无锁频）", "● Healthy (No PROCHOT)"), p.green)
+                    } else {
+                        (l.t("● 等待读取", "● Unavailable"), p.text_muted)
+                    };
+                    ui.label(RichText::new(badge).size(12.0).strong().color(col));
+                });
+            });
+            ui.add_space(8.0);
+            ui.columns(2, |cols| {
+                cols[0].label(RichText::new(match l {
+                    Lang::Zh => format!("USB-C 输入电流限额：{} mA", pwr.input_current_ma),
+                    Lang::En => format!("USB-C Input Current Limit: {} mA", pwr.input_current_ma),
+                }).size(12.5).color(if prochot_bad { p.rose } else { p.text_primary }));
+                cols[0].add_space(4.0);
+                cols[0].label(RichText::new(match l {
+                    Lang::Zh => format!("PD 协商规格：{:.1} V / {:.1} A（{:.0} W）", pwr.pd_voltage_mv as f32 / 1000.0, pwr.pd_current_max_ma as f32 / 1000.0, (pwr.pd_voltage_mv as f32 * pwr.pd_current_max_ma as f32) / 1_000_000.0),
+                    Lang::En => format!("PD Negotiated: {:.1} V / {:.1} A ({:.0} W)", pwr.pd_voltage_mv as f32 / 1000.0, pwr.pd_current_max_ma as f32 / 1000.0, (pwr.pd_voltage_mv as f32 * pwr.pd_current_max_ma as f32) / 1_000_000.0),
+                }).size(12.0).color(p.text_secondary));
+
+                let ph_str = match pwr.prochot_asserted {
+                    Some(true) => l.t("EC_PROCHOT_IN_L = LOW（硬件锁频中！）", "EC_PROCHOT_IN_L = LOW (Throttled!)"),
+                    Some(false) => l.t("EC_PROCHOT_IN_L = HIGH（正常）", "EC_PROCHOT_IN_L = HIGH (Normal)"),
+                    None => l.t("EC_PROCHOT_IN_L：未知", "EC_PROCHOT_IN_L: N/A"),
+                };
+                cols[1].label(RichText::new(ph_str).size(12.5).color(if pwr.prochot_asserted == Some(true) { p.rose } else { p.text_primary }));
+                cols[1].add_space(4.0);
+                let heal_txt = match l {
+                    Lang::Zh => if self.snap.last_prochot_heal.is_empty() {
+                        format!("已自动自愈次数：{} 次", self.snap.prochot_heals)
+                    } else {
+                        format!("已自愈 {} 次 · 最近：{}", self.snap.prochot_heals, self.snap.last_prochot_heal)
+                    },
+                    Lang::En => if self.snap.last_prochot_heal.is_empty() {
+                        format!("Auto-heals: {}", self.snap.prochot_heals)
+                    } else {
+                        format!("Heals: {} · Last: {}", self.snap.prochot_heals, self.snap.last_prochot_heal)
+                    },
+                };
+                cols[1].label(RichText::new(heal_txt).size(12.0).color(p.text_secondary));
+            });
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                let mut guard_on = self.cfg.prochot_guard_enabled;
+                if ui.checkbox(&mut guard_on, l.t("后台自动修复 150mA 掉电锁频（推荐开启）", "Auto-heal 150mA PD collapse & PROCHOT (Recommended)")).changed() {
+                    self.cfg.prochot_guard_enabled = guard_on;
+                    let tok = read_token();
+                    match ipc_call(IpcRequest::SetProchotGuard { token: tok, enabled: guard_on }) {
+                        Ok(r) if r.ok => {
+                            if let Some(c) = r.config { self.cfg = c; }
+                            self.set_banner(if guard_on {
+                                l.t("已启用 PROCHOT 150mA 自动守护", "PROCHOT 150mA Auto-Guard enabled")
+                            } else {
+                                l.t("已关闭 PROCHOT 自动守护", "PROCHOT Auto-Guard disabled")
+                            });
+                        }
+                        Ok(r) => self.set_banner(r.error),
+                        Err(e) => self.set_banner(e),
+                    }
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if primary_button(ui, p, l.t("立即解除限流", "Restore Input Current")).clicked() {
+                        let tok = read_token();
+                        match ipc_call(IpcRequest::HealProchot { token: tok, target_ma: None }) {
+                            Ok(r) if r.ok => {
+                                self.set_banner(r.text.unwrap_or_else(|| l.t("已恢复 USB-C 输入电流限额", "Restored USB-C input current").into()));
+                                self.poll_snapshot();
+                            }
+                            Ok(r) => self.set_banner(r.error),
+                            Err(e) => self.set_banner(e),
+                        }
+                    }
+                });
+            });
+        });
     }
 
     fn render_diagnostics(&mut self, ui: &mut egui::Ui, p: &Palette) {
@@ -1601,10 +1810,24 @@ impl ChrultrabookApp {
 
 impl eframe::App for ChrultrabookApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // 1) Non-blocking drain of background telemetry poller (0.0ms UI stall)
+        self.drain_bg_poll();
+
+        // 2) Instant-settle on viewport maximize/restore/resize
+        let cur_vp = ctx.screen_rect().size();
+        if (cur_vp - self.last_viewport_size).length_sq() > 1.0 {
+            self.last_viewport_size = cur_vp;
+            ctx.request_repaint();
+        }
+
+        // 3) Only mutate global egui Style when theme blend actually changes
         let want_dark = self.theme_mode.is_dark(self.system_dark);
-        let dark_t = ctx.animate_value_with_time(egui::Id::new("theme_blend"), if want_dark { 1.0 } else { 0.0 }, 0.24);
+        let dark_t = ctx.animate_value_with_time(egui::Id::new("theme_blend"), if want_dark { 1.0 } else { 0.0 }, 0.20);
         let pal = Palette::lerp(&Palette::light(), &Palette::dark(), dark_t);
-        apply_fluent_theme(ctx, &pal, dark_t >= 0.5);
+        if (dark_t - self.last_theme_t).abs() > 0.0005 {
+            apply_fluent_theme(ctx, &pal, dark_t >= 0.5);
+            self.last_theme_t = dark_t;
+        }
 
         if !self.icons_applied || self.last_applied_dark != Some(want_dark) {
             if tray::platform::apply_win11_window_chrome(want_dark, !self.icons_applied) {
@@ -1625,14 +1848,6 @@ impl eframe::App for ChrultrabookApp {
         if let Some(m) = pending {
             self.cfg.mode = m;
             self.poll_snapshot();
-        }
-
-        let visible = self.tray.window_visible.load(Ordering::Relaxed);
-        if visible {
-            if self.last_poll.elapsed() >= Duration::from_millis(1500) {
-                self.poll_snapshot();
-            }
-            ctx.request_repaint_after(Duration::from_millis(1500));
         }
 
         egui::SidePanel::left("nav_panel")
@@ -1682,28 +1897,27 @@ impl eframe::App for ChrultrabookApp {
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(pal.canvas).inner_margin(egui::Margin::same(20)))
             .show(ctx, |ui| {
+                // Pin exact live width BEFORE ScrollArea so maximize/restore NEVER clips or lags by 1-2 frames!
+                let live_w = ui.available_width().max(320.0);
                 ui.scope(|ui| {
-                    ui.multiply_opacity(ease);
-                    let slide_y = (1.0 - ease) * 16.0;
-                    if self.tab_slide_dir > 0.0 && slide_y > 0.2 {
-                        ui.add_space(slide_y);
+                    if t < 1.0 {
+                        // Crisp non-relayout micro-fade (starts at 0.62 — zero black flash, zero width thrashing)
+                        ui.multiply_opacity(0.62 + 0.38 * ease);
                     }
-                    egui::ScrollArea::vertical().show(ui, |ui| {
-                        let pad_x = (1.0 - ease) * 10.0 * self.tab_slide_dir;
-                        let margin = egui::Margin {
-                            left: pad_x.max(0.0) as i8,
-                            right: (-pad_x).max(0.0) as i8,
-                            top: 0,
-                            bottom: 0,
-                        };
-                        egui::Frame::NONE.inner_margin(margin).show(ui, |ui| match self.tab {
-                            NavTab::Home => self.render_home(ui, &pal),
-                            NavTab::CustomFan => self.render_custom_fan(ui, &pal),
-                            NavTab::Battery => self.render_battery(ui, &pal),
-                            NavTab::Diagnostics => self.render_diagnostics(ui, &pal),
-                            NavTab::Settings => self.render_settings(ui, &pal),
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            let content_w = (live_w - 6.0).max(320.0);
+                            ui.set_min_width(content_w);
+                            ui.set_max_width(content_w);
+                            match self.tab {
+                                NavTab::Home => self.render_home(ui, &pal),
+                                NavTab::CustomFan => self.render_custom_fan(ui, &pal),
+                                NavTab::Battery => self.render_battery(ui, &pal),
+                                NavTab::Diagnostics => self.render_diagnostics(ui, &pal),
+                                NavTab::Settings => self.render_settings(ui, &pal),
+                            }
                         });
-                    });
                 });
             });
     }
@@ -1970,7 +2184,7 @@ fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(APP_WINDOW_TITLE)
-            .with_inner_size([920.0, 640.0])
+            .with_inner_size([960.0, 690.0])
             .with_min_inner_size([760.0, 520.0])
             .with_visible(!start_minimized)
             .with_icon(Arc::new(icon)),

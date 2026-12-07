@@ -1,12 +1,12 @@
 use crate::config::Config;
-use crate::ec::{BatteryInfo, ChargeControlState, ChipInfo, CrosEc, FanReading, TempSensorReading};
+use crate::ec::{BatteryInfo, ChargeControlState, ChargerPowerInfo, ChipInfo, CrosEc, FanReading, TempSensorReading};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -28,7 +28,19 @@ pub struct TelemetrySnapshot {
     pub kblight_pct: Option<u8>,
     pub battery: Option<BatteryInfo>,
     pub charge_control: ChargeControlState,
+    #[serde(default)]
+    pub charger_power: ChargerPowerInfo,
+    #[serde(default)]
+    pub prochot_heals: u32,
+    #[serde(default)]
+    pub last_prochot_heal: String,
+    #[serde(default)]
+    pub kb_locked: bool,
+    #[serde(default)]
+    pub kb_target: Option<u8>,
 }
+
+fn default_true() -> bool { true }
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -37,9 +49,11 @@ pub enum IpcRequest {
     GetConfig { token: String },
     SaveConfig { token: String, config: Config },
     SetMode { token: String, mode: String, fixed_duty: Option<u8>, profile: Option<String> },
-    SetKbLight { token: String, percent: u8 },
+    SetKbLight { token: String, percent: u8, #[serde(default = "default_true")] lock: bool },
     SetChargeControl { token: String, mode: String, lower: i8, upper: i8 },
     SetChargeCurrentLimit { token: String, ma: u32 },
+    HealProchot { token: String, target_ma: Option<u32> },
+    SetProchotGuard { token: String, enabled: bool },
     RunDiag { token: String, kind: String },
 }
 
@@ -99,6 +113,10 @@ pub struct SharedDaemonState {
     pub target_temp_c: Mutex<f32>,
     pub ec: Mutex<Option<CrosEc>>,
     pub force_resync: Arc<AtomicBool>,
+    pub cached_static: Mutex<Option<(String, String, ChipInfo)>>,
+    pub cached_snapshot: Mutex<Option<(std::time::Instant, TelemetrySnapshot)>>,
+    pub prochot_heals: AtomicU32,
+    pub last_prochot_heal: Mutex<String>,
 }
 
 impl SharedDaemonState {
@@ -139,16 +157,28 @@ impl SharedDaemonState {
             active_profile: cfg.active_profile.clone(),
             applied_duty,
             target_temp_c,
+            prochot_heals: self.prochot_heals.load(Ordering::Relaxed),
+            last_prochot_heal: self.last_prochot_heal.lock().unwrap().clone(),
+            kb_locked: cfg.keyboard_backlight_lock,
+            kb_target: cfg.keyboard_backlight,
             ..Default::default()
         };
 
+        let cached_info = self.cached_static.lock().unwrap().clone();
         let _ = self.with_ec(|ec| {
             snap.connected = true;
-            if let Ok((ro, rw)) = ec.get_version_strings() {
+            if let Some((ref ro, ref rw, ref ci)) = cached_info {
+                snap.ec_ro_version = ro.clone();
+                snap.ec_rw_version = rw.clone();
+                snap.chip = ci.clone();
+            } else {
+                let (ro, rw) = ec.get_version_strings().unwrap_or_default();
+                let ci = ec.get_chip_info().unwrap_or_default();
+                if !ro.is_empty() || !ci.name.is_empty() {
+                    *self.cached_static.lock().unwrap() = Some((ro.clone(), rw.clone(), ci.clone()));
+                }
                 snap.ec_ro_version = ro;
                 snap.ec_rw_version = rw;
-            }
-            if let Ok(ci) = ec.get_chip_info() {
                 snap.chip = ci;
             }
             if let Ok(th) = ec.read_thermal_snapshot() {
@@ -158,6 +188,7 @@ impl SharedDaemonState {
             snap.kblight_pct = ec.get_keyboard_backlight();
             snap.battery = ec.read_battery_info().ok();
             snap.charge_control = ec.get_charge_control();
+            snap.charger_power = ec.read_charger_power_info();
             Ok(())
         });
 
@@ -207,6 +238,19 @@ impl SharedDaemonState {
                         b.serial, b.chemistry,
                         b.flags,
                         snap.charge_control.mode, snap.charge_control.lower_soc, snap.charge_control.upper_soc
+                    ) + &format!(
+                        "USB-C Input   : {} mA (PD max {} mV / {} mA / {:.1} W)\nEC_PROCHOT_IN : {}\nPROCHOT Guard : heals={} {}\n",
+                        snap.charger_power.input_current_ma,
+                        snap.charger_power.pd_voltage_mv,
+                        snap.charger_power.pd_current_max_ma,
+                        (snap.charger_power.pd_voltage_mv as f32 * snap.charger_power.pd_current_max_ma as f32) / 1_000_000.0,
+                        match snap.charger_power.prochot_asserted {
+                            Some(true) => "ASSERTED (LOW - Throttling!)",
+                            Some(false) => "Normal (High)",
+                            None => "N/A",
+                        },
+                        snap.prochot_heals,
+                        if snap.last_prochot_heal.is_empty() { String::new() } else { format!("({})", snap.last_prochot_heal) }
                     ));
                 }
                 return Err("Battery memmap unavailable".into());
@@ -265,6 +309,8 @@ impl SharedDaemonState {
             | IpcRequest::SetKbLight { token, .. }
             | IpcRequest::SetChargeControl { token, .. }
             | IpcRequest::SetChargeCurrentLimit { token, .. }
+            | IpcRequest::HealProchot { token, .. }
+            | IpcRequest::SetProchotGuard { token, .. }
             | IpcRequest::RunDiag { token, .. } => token.as_str(),
         };
         if req_tok != expected_token {
@@ -272,13 +318,33 @@ impl SharedDaemonState {
         }
 
         match req {
-            IpcRequest::Snapshot { .. } => IpcResponse {
-                ok: true,
-                error: String::new(),
-                snapshot: Some(self.build_snapshot()),
-                config: None,
-                text: None,
-            },
+            IpcRequest::Snapshot { .. } => {
+                // Serve warm (<1200ms) snapshot directly from RAM (<1ms IPC latency, zero EC contention)
+                if let Ok(guard) = self.cached_snapshot.lock() {
+                    if let Some((ts, ref snap)) = *guard {
+                        if ts.elapsed() < Duration::from_millis(1200) {
+                            return IpcResponse {
+                                ok: true,
+                                error: String::new(),
+                                snapshot: Some(snap.clone()),
+                                config: None,
+                                text: None,
+                            };
+                        }
+                    }
+                }
+                let snap = self.build_snapshot();
+                if let Ok(mut guard) = self.cached_snapshot.lock() {
+                    *guard = Some((std::time::Instant::now(), snap.clone()));
+                }
+                IpcResponse {
+                    ok: true,
+                    error: String::new(),
+                    snapshot: Some(snap),
+                    config: None,
+                    text: None,
+                }
+            }
             IpcRequest::GetConfig { .. } => IpcResponse {
                 ok: true,
                 error: String::new(),
@@ -293,6 +359,7 @@ impl SharedDaemonState {
                 }
                 *self.cfg.lock().unwrap() = config.clone();
                 self.force_resync.store(true, Ordering::SeqCst);
+                if let Ok(mut cs) = self.cached_snapshot.lock() { *cs = None; }
                 IpcResponse { ok: true, error: String::new(), snapshot: None, config: Some(config), text: None }
             }
             IpcRequest::SetMode { mode, fixed_duty, profile, .. } => {
@@ -310,12 +377,26 @@ impl SharedDaemonState {
                 let out_cfg = cfg.clone();
                 drop(cfg);
                 self.force_resync.store(true, Ordering::SeqCst);
+                if let Ok(mut cs) = self.cached_snapshot.lock() { *cs = None; }
                 IpcResponse { ok: true, error: String::new(), snapshot: None, config: Some(out_cfg), text: None }
             }
-            IpcRequest::SetKbLight { percent, .. } => match self.with_ec(|ec| ec.set_keyboard_backlight(percent).map_err(|e| e.0)) {
-                Ok(()) => IpcResponse { ok: true, error: String::new(), snapshot: None, config: None, text: None },
-                Err(e) => IpcResponse::err(e),
-            },
+            IpcRequest::SetKbLight { percent, lock, .. } => {
+                let pct = percent.min(100);
+                match self.with_ec(|ec| ec.set_keyboard_backlight(pct).map_err(|e| e.0)) {
+                    Ok(()) => {
+                        let mut cfg = self.cfg.lock().unwrap();
+                        cfg.keyboard_backlight = Some(pct);
+                        cfg.keyboard_backlight_lock = lock;
+                        let _ = cfg.save(&self.cfg_path);
+                        let out_cfg = cfg.clone();
+                        drop(cfg);
+                        self.force_resync.store(true, Ordering::SeqCst);
+                if let Ok(mut cs) = self.cached_snapshot.lock() { *cs = None; }
+                        IpcResponse { ok: true, error: String::new(), snapshot: None, config: Some(out_cfg), text: None }
+                    }
+                    Err(e) => IpcResponse::err(e),
+                }
+            }
             IpcRequest::SetChargeControl { mode, lower, upper, .. } => {
                 match self.with_ec(|ec| ec.set_charge_control(&mode, lower, upper).map_err(|e| e.0)) {
                     Ok(()) => IpcResponse { ok: true, error: String::new(), snapshot: None, config: None, text: None },
@@ -327,6 +408,49 @@ impl SharedDaemonState {
                     Ok(()) => IpcResponse { ok: true, error: String::new(), snapshot: None, config: None, text: None },
                     Err(e) => IpcResponse::err(e),
                 }
+            }
+            IpcRequest::HealProchot { target_ma, .. } => {
+                let cfg_restore = self.cfg.lock().unwrap().prochot_restore_ma;
+                let res = self.with_ec(|ec| {
+                    let pwr = ec.read_charger_power_info();
+                    let ma = target_ma.unwrap_or_else(|| {
+                        if pwr.pd_current_max_ma >= 1500 {
+                            (pwr.pd_current_max_ma as u32).saturating_sub(150).min(cfg_restore).max(1500)
+                        } else {
+                            cfg_restore
+                        }
+                    });
+                    ec.set_input_current_limit(ma).map_err(|e| e.0)?;
+                    let after = ec.read_charger_power_info();
+                    Ok((pwr.input_current_ma, ma, after.input_current_ma, after.prochot_asserted))
+                });
+                match res {
+                    Ok((before_ma, req_ma, after_ma, prochot)) => {
+                        self.prochot_heals.fetch_add(1, Ordering::Relaxed);
+                if let Ok(mut cs) = self.cached_snapshot.lock() { *cs = None; }
+                        let msg = format!("{before_ma}mA -> {after_ma}mA (req {req_ma}mA)");
+                        *self.last_prochot_heal.lock().unwrap() = msg.clone();
+                        let st = match prochot {
+                            Some(false) => "PROCHOT released",
+                            Some(true) => "PROCHOT still asserted",
+                            None => "ok",
+                        };
+                        IpcResponse { ok: true, error: String::new(), snapshot: None, config: None, text: Some(format!("{msg} · {st}")) }
+                    }
+                    Err(e) => IpcResponse::err(e),
+                }
+            }
+            IpcRequest::SetProchotGuard { enabled, .. } => {
+                let mut cfg = self.cfg.lock().unwrap();
+                cfg.prochot_guard_enabled = enabled;
+                if let Err(e) = cfg.save(&self.cfg_path) {
+                    return IpcResponse::err(e);
+                }
+                let out_cfg = cfg.clone();
+                drop(cfg);
+                self.force_resync.store(true, Ordering::SeqCst);
+                if let Ok(mut cs) = self.cached_snapshot.lock() { *cs = None; }
+                IpcResponse { ok: true, error: String::new(), snapshot: None, config: Some(out_cfg), text: None }
             }
             IpcRequest::RunDiag { kind, .. } => match self.run_diag(&kind) {
                 Ok(text) => IpcResponse { ok: true, error: String::new(), snapshot: None, config: None, text: Some(text) },
@@ -343,16 +467,21 @@ pub fn spawn_ipc_server(shared: Arc<SharedDaemonState>, stop: Arc<AtomicBool>) {
             eprintln!("[crosec-fan] IPC failed to bind {IPC_ADDR}");
             return;
         };
-        let _ = listener.set_nonblocking(true);
-        while !stop.load(Ordering::Relaxed) {
-            match listener.accept() {
-                Ok((stream, _)) => {
+        // Blocking accept = 0.0ms IPC latency and 0% idle wakeups (woken by wake_ipc_server on stop)
+        for incoming in listener.incoming() {
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            match incoming {
+                Ok(stream) => {
                     let sh = shared.clone();
                     let tok = token.clone();
                     thread::spawn(move || {
+                        let _ = stream.set_nodelay(true);
                         let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
                         let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-                        let mut reader = BufReader::new(stream.try_clone().unwrap());
+                        let Ok(clone_s) = stream.try_clone() else { return; };
+                        let mut reader = BufReader::new(clone_s);
                         let mut line = String::new();
                         if reader.read_line(&mut line).is_ok() && !line.trim().is_empty() {
                             let resp = match serde_json::from_str::<IpcRequest>(line.trim()) {
@@ -367,20 +496,22 @@ pub fn spawn_ipc_server(shared: Arc<SharedDaemonState>, stop: Arc<AtomicBool>) {
                         }
                     });
                 }
-                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(60));
-                }
                 Err(_) => {
-                    thread::sleep(Duration::from_millis(200));
+                    thread::sleep(Duration::from_millis(50));
                 }
             }
         }
     });
 }
 
+pub fn wake_ipc_server() {
+    let _ = TcpStream::connect_timeout(&IPC_ADDR.parse().unwrap(), Duration::from_millis(100));
+}
+
 pub fn ipc_call(req: IpcRequest) -> Result<IpcResponse, String> {
     let mut stream = TcpStream::connect_timeout(&IPC_ADDR.parse().unwrap(), Duration::from_millis(800))
         .map_err(|e| format!("CrosEcFan service offline ({e})"))?;
+    let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(8)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
     let mut line = serde_json::to_string(&req).map_err(|e| e.to_string())?;

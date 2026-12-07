@@ -3,11 +3,11 @@ mod win_service;
 
 use crosec_fan::config::{Config, FanControllerState};
 use crosec_fan::ec::{CrosEc, ThermalSnapshot};
-use crosec_fan::ipc::{spawn_ipc_server, SharedDaemonState};
+use crosec_fan::ipc::{spawn_ipc_server, wake_ipc_server, SharedDaemonState};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -53,12 +53,18 @@ pub fn run_daemon_loop(cfg_path: PathBuf, stop_flag: Arc<AtomicBool>, force_resy
         target_temp_c: Mutex::new(0.0),
         ec: Mutex::new(CrosEc::open().ok()),
         force_resync: force_resync.clone(),
+        cached_static: Mutex::new(None),
+        cached_snapshot: Mutex::new(None),
+        prochot_heals: AtomicU32::new(0),
+        last_prochot_heal: Mutex::new(String::new()),
     });
     spawn_ipc_server(shared.clone(), stop_flag.clone());
 
     let mut ctrl = FanControllerState::default();
     let mut last_written_duty: Option<Option<u8>> = None;
     let mut last_write_at = Instant::now() - Duration::from_secs(3600);
+    let mut last_prochot_check = Instant::now() - Duration::from_secs(3600);
+    let mut last_prochot_heal_at = Instant::now() - Duration::from_secs(3600);
     let mut last_wall = SystemTime::now();
 
     while !stop_flag.load(Ordering::Relaxed) {
@@ -125,6 +131,48 @@ pub fn run_daemon_loop(cfg_path: PathBuf, stop_flag: Arc<AtomicBool>, force_resy
                         *ec_guard = None;
                     }
                 }
+
+                // 1) Persistent Keyboard Backlight Lock: prevents Chrome EC / crosecservice / wake from turning 0% back on
+                if let Some(ref ec) = *ec_guard {
+                    if cfg.keyboard_backlight_lock {
+                        if let Some(want_kb) = cfg.keyboard_backlight {
+                            let cur_kb = ec.get_keyboard_backlight();
+                            if resync_requested || sleep_resumed || cur_kb != Some(want_kb) {
+                                let _ = ec.set_keyboard_backlight(want_kb);
+                            }
+                        }
+                    }
+
+                    // 2) Chrome EC 150mA USB-C PD input-current collapse & EC_PROCHOT_IN_L Auto-Guard (every 4s + wake)
+                    if cfg.prochot_guard_enabled
+                        && (resync_requested || sleep_resumed || last_prochot_check.elapsed().as_secs() >= 4)
+                    {
+                        last_prochot_check = Instant::now();
+                        let pwr = ec.read_charger_power_info();
+                        let collapsed = pwr.supported
+                            && pwr.ac
+                            && pwr.input_current_ma > 0
+                            && (pwr.input_current_ma as u32) < cfg.prochot_min_input_ma
+                            && (pwr.pd_current_max_ma >= 1500 || pwr.prochot_asserted == Some(true));
+                        if collapsed && last_prochot_heal_at.elapsed().as_secs() >= 10 {
+                            let target_ma = if pwr.pd_current_max_ma >= 1500 {
+                                (pwr.pd_current_max_ma as u32)
+                                    .saturating_sub(150)
+                                    .min(cfg.prochot_restore_ma)
+                                    .max(1500)
+                            } else {
+                                cfg.prochot_restore_ma
+                            };
+                            if ec.set_input_current_limit(target_ma).is_ok() {
+                                last_prochot_heal_at = Instant::now();
+                                shared.prochot_heals.fetch_add(1, Ordering::Relaxed);
+                                let msg = format!("Auto-healed {}mA -> {}mA", pwr.input_current_ma, target_ma);
+                                *shared.last_prochot_heal.lock().unwrap() = msg.clone();
+                                eprintln!("[crosec-fan] PROCHOT guard: {msg}");
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -136,6 +184,8 @@ pub fn run_daemon_loop(cfg_path: PathBuf, stop_flag: Arc<AtomicBool>, force_resy
             remaining -= chunk;
         }
     }
+
+    wake_ipc_server();
 
     // Hardware safety failsafe: ALWAYS return fan control to EC firmware on shutdown
     let mut ec_guard = shared.ec.lock().unwrap();
@@ -190,6 +240,19 @@ fn cmd_status(cfg_path: &Path) -> i32 {
             let cc = ec.get_charge_control();
             if cc.supported {
                 println!("ChargeCtrl : mode={} sustain={}..{}%", cc.mode, cc.lower_soc, cc.upper_soc);
+            }
+            let pwr = ec.read_charger_power_info();
+            if pwr.supported {
+                let ph = match pwr.prochot_asserted {
+                    Some(true) => "ASSERTED(LOW)",
+                    Some(false) => "Normal(High)",
+                    None => "N/A",
+                };
+                println!(
+                    "Power/PD   : AC={} input={} mA | PD max={} mV / {} mA ({:.1} W) | PROCHOT={}",
+                    pwr.ac, pwr.input_current_ma, pwr.pd_voltage_mv, pwr.pd_current_max_ma,
+                    (pwr.pd_voltage_mv as f32 * pwr.pd_current_max_ma as f32) / 1_000_000.0, ph
+                );
             }
             if let Some((t, m)) = pick_target_temp(&cfg, &snap) {
                 let d = cfg.interpolate_duty(t);
@@ -248,7 +311,37 @@ fn main() {
                 }
             };
             match CrosEc::open().and_then(|ec| ec.set_keyboard_backlight(pct)) {
-                Ok(()) => { println!("Set keyboard backlight to {pct}%."); 0 }
+                Ok(()) => {
+                    if let Ok(mut c) = Config::load_or_create(&cfg_path) {
+                        c.keyboard_backlight = Some(pct);
+                        c.keyboard_backlight_lock = true;
+                        let _ = c.save(&cfg_path);
+                    }
+                    println!("Set keyboard backlight to {pct}% (locked in config).");
+                    0
+                }
+                Err(e) => { eprintln!("Error: {e}"); 1 }
+            }
+        }
+        "heal-prochot" => {
+            let req_ma: Option<u32> = args.get(2).and_then(|s| s.parse().ok());
+            match CrosEc::open().and_then(|ec| {
+                let before = ec.read_charger_power_info();
+                let ma = req_ma.unwrap_or_else(|| {
+                    if before.pd_current_max_ma >= 1500 {
+                        (before.pd_current_max_ma as u32).saturating_sub(150).min(2850).max(1500)
+                    } else {
+                        2850
+                    }
+                });
+                ec.set_input_current_limit(ma)?;
+                let after = ec.read_charger_power_info();
+                Ok((before.input_current_ma, ma, after.input_current_ma, after.prochot_asserted))
+            }) {
+                Ok((b, req, a, ph)) => {
+                    println!("Input current limit: {b} mA -> {a} mA (requested {req} mA) | PROCHOT={ph:?}");
+                    0
+                }
                 Err(e) => { eprintln!("Error: {e}"); 1 }
             }
         }
@@ -277,7 +370,7 @@ fn main() {
         }
         _ => {
             println!(
-                "crosec-fan v0.2.0 — Zero-subprocess Rust ChromeOS EC Fan Controller\n\n\
+                "crosec-fan v0.2.7 — Zero-subprocess Rust ChromeOS EC Fan Controller\n\n\
                  Usage:\n  \
                  crosec-fan status [--config <path>]       Show live EC temps, fan RPMs, battery & curve\n  \
                  crosec-fan duty <0-100>                   Set manual PWM fan duty\n  \
