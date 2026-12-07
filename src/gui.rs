@@ -2890,7 +2890,19 @@ fn main() -> eframe::Result<()> {
         height: 128,
     };
 
+    let mut wgpu_options = eframe::egui_wgpu::WgpuConfiguration::default();
+    #[cfg(windows)]
+    {
+        if let eframe::egui_wgpu::WgpuSetup::CreateNew(ref mut create_new) = wgpu_options.wgpu_setup {
+            // Native DX12 Flip-Model swapchain eliminates legacy OpenGL WGL black-line resize tearing under Win11 DWM
+            create_new.instance_descriptor.backends = eframe::wgpu::Backends::DX12;
+            create_new.instance_descriptor.backend_options.dx12.shader_compiler = eframe::wgpu::Dx12Compiler::Fxc;
+            create_new.power_preference = eframe::wgpu::PowerPreference::LowPower;
+        }
+    }
     let options = eframe::NativeOptions {
+        renderer: eframe::Renderer::Wgpu,
+        wgpu_options,
         viewport: egui::ViewportBuilder::default()
             .with_title(APP_WINDOW_TITLE)
             .with_inner_size([960.0, 690.0])

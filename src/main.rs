@@ -401,7 +401,7 @@ fn main() {
         }
         _ => {
             println!(
-                "crosec-fan v0.2.8 — Zero-subprocess Rust ChromeOS EC Fan Controller\n\n\
+                "crosec-fan v0.2.9 — Zero-subprocess Rust ChromeOS EC Fan Controller\n\n\
                  Usage:\n  \
                  crosec-fan status [--config <path>]       Show live EC temps, fan RPMs, battery & curve\n  \
                  crosec-fan duty <0-100>                   Set manual PWM fan duty\n  \
