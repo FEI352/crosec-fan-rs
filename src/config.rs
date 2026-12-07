@@ -89,6 +89,8 @@ pub struct Config {
     pub keyboard_backlight: Option<u8>,
     /// Continuously re-assert `keyboard_backlight` across idle/sleep/resume & crosecservice overrides
     pub keyboard_backlight_lock: bool,
+    /// Auto-dim keyboard backlight after N seconds of user inactivity (0 = disabled; presets: 0, 15, 30, 60)
+    pub keyboard_backlight_idle_sec: u32,
     /// Auto-heal Chrome EC 150mA USB-C PD input-current collapse & EC_PROCHOT_IN_L hardware throttle
     pub prochot_guard_enabled: bool,
     /// Input current threshold (mA) below which PROCHOT guard triggers when AC + PD >= 1500mA
@@ -118,6 +120,7 @@ impl Default for Config {
             profiles,
             keyboard_backlight: None,
             keyboard_backlight_lock: true,
+            keyboard_backlight_idle_sec: 0,
             prochot_guard_enabled: true,
             prochot_min_input_ma: 1000,
             prochot_restore_ma: 2850,
@@ -187,6 +190,10 @@ impl Config {
         self.max_step_down = self.max_step_down.clamp(1, 100);
         self.emergency_temp_c = self.emergency_temp_c.clamp(70.0, 105.0);
         self.keepalive_sec = self.keepalive_sec.clamp(5, 300);
+        if let Some(ref mut kb) = self.keyboard_backlight {
+            *kb = (*kb).min(100);
+        }
+        self.keyboard_backlight_idle_sec = self.keyboard_backlight_idle_sec.min(3600);
         if self.profiles.is_empty() {
             self.profiles = FanProfile::defaults();
         }
@@ -342,5 +349,19 @@ mod tests {
         assert_eq!(st.compute_next_duty(&cfg, 50.0, 50.0), Some(100));
         cfg.mode = "auto".into();
         assert_eq!(st.compute_next_duty(&cfg, 50.0, 50.0), None);
+    }
+
+    #[test]
+    fn test_kb_idle_dim_config_default_and_normalize() {
+        let legacy: Config = toml::from_str("mode = \"curve\"\n").unwrap();
+        assert_eq!(legacy.keyboard_backlight_idle_sec, 0);
+        assert!(legacy.keyboard_backlight_lock);
+
+        let mut cfg = Config::default();
+        cfg.keyboard_backlight = Some(150);
+        cfg.keyboard_backlight_idle_sec = 9999;
+        cfg.normalize();
+        assert_eq!(cfg.keyboard_backlight, Some(100));
+        assert_eq!(cfg.keyboard_backlight_idle_sec, 3600);
     }
 }

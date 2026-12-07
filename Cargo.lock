@@ -304,7 +304,7 @@ dependencies = [
 
 [[package]]
 name = "crosec-fan"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "eframe",
  "serde",

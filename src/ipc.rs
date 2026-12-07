@@ -9,9 +9,22 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const IPC_ADDR: &str = "127.0.0.1:19804";
+pub const KB_IDLE_LEASE_SECS: u64 = 30;
+
+/// Returns `true` when daemon `kb_idle_dimmed` is active and its 30s GUI liveness lease has expired
+/// (or is missing), signaling the daemon to automatically unlock & restore keyboard backlight.
+pub fn is_kb_idle_lease_expired(dimmed: bool, lease_until: Option<Instant>, now: Instant) -> bool {
+    if !dimmed {
+        return false;
+    }
+    match lease_until {
+        Some(until) => now >= until,
+        None => true,
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 pub struct TelemetrySnapshot {
@@ -38,6 +51,10 @@ pub struct TelemetrySnapshot {
     pub kb_locked: bool,
     #[serde(default)]
     pub kb_target: Option<u8>,
+    #[serde(default)]
+    pub kb_idle_sec: u32,
+    #[serde(default)]
+    pub kb_idle_dimmed: bool,
 }
 
 fn default_true() -> bool { true }
@@ -50,6 +67,15 @@ pub enum IpcRequest {
     SaveConfig { token: String, config: Config },
     SetMode { token: String, mode: String, fixed_duty: Option<u8>, profile: Option<String> },
     SetKbLight { token: String, percent: u8, #[serde(default = "default_true")] lock: bool },
+    SetKbIdleDim { token: String, idle_sec: u32 },
+    SetKbEphemeral {
+        token: String,
+        percent: u8,
+        dimmed: bool,
+        #[serde(default = "default_true")]
+        sync_driver: bool,
+    },
+    KbIdleHeartbeat { token: String },
     SetChargeControl { token: String, mode: String, lower: i8, upper: i8 },
     SetChargeCurrentLimit { token: String, ma: u32 },
     HealProchot { token: String, target_ma: Option<u32> },
@@ -117,6 +143,8 @@ pub struct SharedDaemonState {
     pub cached_snapshot: Mutex<Option<(std::time::Instant, TelemetrySnapshot)>>,
     pub prochot_heals: AtomicU32,
     pub last_prochot_heal: Mutex<String>,
+    pub kb_idle_dimmed: AtomicBool,
+    pub kb_idle_lease_until: Mutex<Option<Instant>>,
 }
 
 impl SharedDaemonState {
@@ -161,6 +189,8 @@ impl SharedDaemonState {
             last_prochot_heal: self.last_prochot_heal.lock().unwrap().clone(),
             kb_locked: cfg.keyboard_backlight_lock,
             kb_target: cfg.keyboard_backlight,
+            kb_idle_sec: cfg.keyboard_backlight_idle_sec,
+            kb_idle_dimmed: self.kb_idle_dimmed.load(Ordering::Acquire),
             ..Default::default()
         };
 
@@ -307,6 +337,9 @@ impl SharedDaemonState {
             | IpcRequest::SaveConfig { token, .. }
             | IpcRequest::SetMode { token, .. }
             | IpcRequest::SetKbLight { token, .. }
+            | IpcRequest::SetKbIdleDim { token, .. }
+            | IpcRequest::SetKbEphemeral { token, .. }
+            | IpcRequest::KbIdleHeartbeat { token }
             | IpcRequest::SetChargeControl { token, .. }
             | IpcRequest::SetChargeCurrentLimit { token, .. }
             | IpcRequest::HealProchot { token, .. }
@@ -382,20 +415,113 @@ impl SharedDaemonState {
             }
             IpcRequest::SetKbLight { percent, lock, .. } => {
                 let pct = percent.min(100);
+                // Update in-memory target BEFORE clearing `kb_idle_dimmed` & writing hardware so the
+                // daemon loop can never race and re-assert the old brightness value.
+                let (prev_kb, prev_lock) = {
+                    let mut cfg = self.cfg.lock().unwrap();
+                    let prev = (cfg.keyboard_backlight, cfg.keyboard_backlight_lock);
+                    cfg.keyboard_backlight = Some(pct);
+                    cfg.keyboard_backlight_lock = lock;
+                    prev
+                };
+                let prev_dimmed = self.kb_idle_dimmed.swap(false, Ordering::SeqCst);
+                let prev_lease = self.kb_idle_lease_until.lock().unwrap().take();
+
                 match self.with_ec(|ec| ec.set_keyboard_backlight(pct).map_err(|e| e.0)) {
                     Ok(()) => {
-                        let mut cfg = self.cfg.lock().unwrap();
-                        cfg.keyboard_backlight = Some(pct);
-                        cfg.keyboard_backlight_lock = lock;
-                        let _ = cfg.save(&self.cfg_path);
-                        let out_cfg = cfg.clone();
-                        drop(cfg);
-                        self.force_resync.store(true, Ordering::SeqCst);
-                if let Ok(mut cs) = self.cached_snapshot.lock() { *cs = None; }
+                        let out_cfg = {
+                            let cfg = self.cfg.lock().unwrap();
+                            let _ = cfg.save(&self.cfg_path);
+                            cfg.clone()
+                        };
+                        if let Ok(mut cs) = self.cached_snapshot.lock() { *cs = None; }
                         IpcResponse { ok: true, error: String::new(), snapshot: None, config: Some(out_cfg), text: None }
                     }
-                    Err(e) => IpcResponse::err(e),
+                    Err(e) => {
+                        {
+                            let mut cfg = self.cfg.lock().unwrap();
+                            cfg.keyboard_backlight = prev_kb;
+                            cfg.keyboard_backlight_lock = prev_lock;
+                        }
+                        if prev_dimmed {
+                            *self.kb_idle_lease_until.lock().unwrap() = prev_lease;
+                            self.kb_idle_dimmed.store(true, Ordering::SeqCst);
+                        }
+                        IpcResponse::err(e)
+                    }
                 }
+            }
+            IpcRequest::SetKbIdleDim { idle_sec, .. } => {
+                let clamped = idle_sec.min(3600);
+                let (want_kb, out_cfg) = {
+                    let mut cfg = self.cfg.lock().unwrap();
+                    cfg.keyboard_backlight_idle_sec = clamped;
+                    if let Err(e) = cfg.save(&self.cfg_path) {
+                        return IpcResponse::err(e);
+                    }
+                    (cfg.keyboard_backlight, cfg.clone())
+                };
+                if clamped == 0 {
+                    *self.kb_idle_lease_until.lock().unwrap() = None;
+                    let was_dimmed = self.kb_idle_dimmed.swap(false, Ordering::SeqCst);
+                    if was_dimmed {
+                        if let Some(pct) = want_kb {
+                            let _ = self.with_ec(|ec| ec.set_keyboard_backlight(pct).map_err(|e| e.0));
+                        }
+                    }
+                }
+                if let Ok(mut cs) = self.cached_snapshot.lock() { *cs = None; }
+                IpcResponse { ok: true, error: String::new(), snapshot: None, config: Some(out_cfg), text: None }
+            }
+            IpcRequest::SetKbEphemeral { percent, dimmed, sync_driver, .. } => {
+                let pct = percent.min(100);
+                let prev_dimmed = self.kb_idle_dimmed.load(Ordering::Acquire);
+                let prev_lease = *self.kb_idle_lease_until.lock().unwrap();
+                // Arm lease + `kb_idle_dimmed = true` BEFORE writing when dimming so daemon lock never races
+                // and never sees a missing lease.
+                if dimmed {
+                    *self.kb_idle_lease_until.lock().unwrap() =
+                        Some(Instant::now() + Duration::from_secs(KB_IDLE_LEASE_SECS));
+                    self.kb_idle_dimmed.store(true, Ordering::SeqCst);
+                }
+                let res = self.with_ec(|ec| {
+                    let wr = if sync_driver {
+                        ec.set_keyboard_backlight(pct)
+                    } else {
+                        ec.set_keyboard_backlight_direct_ec(pct)
+                    };
+                    wr.map_err(|e| e.0)
+                });
+                match res {
+                    Ok(()) => {
+                        if dimmed {
+                            *self.kb_idle_lease_until.lock().unwrap() =
+                                Some(Instant::now() + Duration::from_secs(KB_IDLE_LEASE_SECS));
+                        } else {
+                            // Clear AFTER writing when restoring so daemon lock resumes cleanly.
+                            self.kb_idle_dimmed.store(false, Ordering::SeqCst);
+                            *self.kb_idle_lease_until.lock().unwrap() = None;
+                        }
+                        if let Ok(mut cs) = self.cached_snapshot.lock() { *cs = None; }
+                        IpcResponse { ok: true, error: String::new(), snapshot: None, config: None, text: None }
+                    }
+                    Err(e) => {
+                        if dimmed && !prev_dimmed {
+                            self.kb_idle_dimmed.store(false, Ordering::SeqCst);
+                            *self.kb_idle_lease_until.lock().unwrap() = prev_lease;
+                        }
+                        if let Ok(mut cs) = self.cached_snapshot.lock() { *cs = None; }
+                        IpcResponse::err(e)
+                    }
+                }
+            }
+            IpcRequest::KbIdleHeartbeat { .. } => {
+                // Zero EC/HID I/O: only refreshes the 30s liveness lease while dimmed.
+                if self.kb_idle_dimmed.load(Ordering::Acquire) {
+                    *self.kb_idle_lease_until.lock().unwrap() =
+                        Some(Instant::now() + Duration::from_secs(KB_IDLE_LEASE_SECS));
+                }
+                IpcResponse { ok: true, error: String::new(), snapshot: None, config: None, text: None }
             }
             IpcRequest::SetChargeControl { mode, lower, upper, .. } => {
                 match self.with_ec(|ec| ec.set_charge_control(&mode, lower, upper).map_err(|e| e.0)) {
@@ -521,4 +647,60 @@ pub fn ipc_call(req: IpcRequest) -> Result<IpcResponse, String> {
     let mut reply = String::new();
     reader.read_line(&mut reply).map_err(|e| e.to_string())?;
     serde_json::from_str::<IpcResponse>(reply.trim()).map_err(|e| format!("bad ipc reply: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verify_kb_ipc_request_serialization() {
+        let req_idle = IpcRequest::SetKbIdleDim { token: "t".into(), idle_sec: 30 };
+        let js_idle = serde_json::to_string(&req_idle).unwrap();
+        assert!(js_idle.contains("\"op\":\"set_kb_idle_dim\""));
+        let parsed: IpcRequest = serde_json::from_str(&js_idle).unwrap();
+        match parsed {
+            IpcRequest::SetKbIdleDim { idle_sec, .. } => assert_eq!(idle_sec, 30),
+            _ => panic!("unexpected variant"),
+        }
+
+        // Default `sync_driver = true` when omitted by callers
+        let raw_eph = r#"{"op":"set_kb_ephemeral","token":"t","percent":0,"dimmed":true}"#;
+        let parsed_eph: IpcRequest = serde_json::from_str(raw_eph).unwrap();
+        match parsed_eph {
+            IpcRequest::SetKbEphemeral { percent, dimmed, sync_driver, .. } => {
+                assert_eq!(percent, 0);
+                assert!(dimmed);
+                assert!(sync_driver);
+            }
+            _ => panic!("unexpected variant"),
+        }
+
+        let req_hb = IpcRequest::KbIdleHeartbeat { token: "t".into() };
+        let js_hb = serde_json::to_string(&req_hb).unwrap();
+        assert!(js_hb.contains("\"op\":\"kb_idle_heartbeat\""));
+        let parsed_hb: IpcRequest = serde_json::from_str(&js_hb).unwrap();
+        assert!(matches!(parsed_hb, IpcRequest::KbIdleHeartbeat { .. }));
+    }
+
+    #[test]
+    fn verify_kb_idle_lease_expiry_logic() {
+        let now = Instant::now();
+        let future = now + Duration::from_secs(KB_IDLE_LEASE_SECS);
+        let past = now - Duration::from_secs(1);
+
+        // Not dimmed -> never expired
+        assert!(!is_kb_idle_lease_expired(false, None, now));
+        assert!(!is_kb_idle_lease_expired(false, Some(past), now));
+
+        // Dimmed with active future lease -> not expired
+        assert!(!is_kb_idle_lease_expired(true, Some(future), now));
+
+        // Dimmed at or past lease deadline -> expired
+        assert!(is_kb_idle_lease_expired(true, Some(now), now));
+        assert!(is_kb_idle_lease_expired(true, Some(past), now));
+
+        // Dimmed without a lease -> fail-safe expired so keyboard can never get stuck dark
+        assert!(is_kb_idle_lease_expired(true, None, now));
+    }
 }

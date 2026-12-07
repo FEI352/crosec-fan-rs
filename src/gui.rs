@@ -3,6 +3,10 @@
 mod tray;
 
 use crosec_fan::config::{Config, CurvePoint, FanProfile};
+use crosec_fan::hid_kb::{
+    self, apply_kb_snapshot_sync, compute_fade_steps, evaluate_idle_dim, HotkeyBrightnessState,
+    IdleDimAction, KbHotkey,
+};
 use crosec_fan::ipc::{ipc_call, read_token, IpcRequest, TelemetrySnapshot};
 use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 use std::collections::VecDeque;
@@ -10,6 +14,7 @@ use std::env;
 use std::fs;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -286,6 +291,551 @@ impl BgPoller {
     }
 }
 
+enum KbCommand {
+    SetTarget {
+        percent: u8,
+        lock: bool,
+        banner: String,
+    },
+    SetIdleSec {
+        idle_sec: u32,
+        banner: String,
+    },
+    SyncFromSnapshot {
+        kb_target: Option<u8>,
+        kblight_pct: Option<u8>,
+        lock: bool,
+        idle_sec: u32,
+        dimmed: bool,
+    },
+    Hotkey(KbHotkey),
+    Shutdown,
+}
+
+enum KbUiUpdate {
+    TargetApplied {
+        percent: u8,
+        lock: bool,
+        cfg: Option<Config>,
+        banner: Option<String>,
+        from_hotkey: bool,
+    },
+    IdleSecApplied {
+        idle_sec: u32,
+        cfg: Option<Config>,
+        banner: Option<String>,
+    },
+    ErrorBanner(String),
+}
+
+struct KbController {
+    stop: Arc<AtomicBool>,
+    tx: Option<mpsc::Sender<KbCommand>>,
+    ui_rx: mpsc::Receiver<KbUiUpdate>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl Drop for KbController {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        // Send explicit Shutdown and drop sender FIRST so `cmd_rx.recv_timeout` wakes immediately,
+        // then join the actor thread so exit-time brightness restore completes before `main()` exits.
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(KbCommand::Shutdown);
+            drop(tx);
+        }
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl KbController {
+    fn start(
+        ctx: egui::Context,
+        stop: Arc<AtomicBool>,
+        poll_now: Arc<AtomicBool>,
+        init_target: Option<u8>,
+        init_lock: bool,
+        init_idle_sec: u32,
+    ) -> Self {
+        let (cmd_tx, cmd_rx) = mpsc::channel::<KbCommand>();
+        let (ui_tx, ui_rx) = mpsc::channel::<KbUiUpdate>();
+
+        // 1) Session-1 overlapped HID hotkey listener on croskbhidremapper COL02
+        let hk_tx = cmd_tx.clone();
+        hid_kb::spawn_hotkey_listener(stop.clone(), move |hk| {
+            let _ = hk_tx.send(KbCommand::Hotkey(hk));
+        });
+
+        // 2) Single-actor KB IPC, heartbeat & safe 250ms idle-dim controller thread (zero UI stall)
+        let stop_actor = stop.clone();
+        let handle = thread::spawn(move || {
+            let mut hk_state = HotkeyBrightnessState::new(init_target.unwrap_or(50));
+            let mut target_known = init_target.is_some();
+            let mut lock_kb = init_lock;
+            let mut idle_sec = init_idle_sec;
+            let mut dimmed = false;
+            let mut hw_partially_dimmed = false;
+            let mut last_local_write = Instant::now() - Duration::from_secs(60);
+            let mut last_heartbeat = Instant::now() - Duration::from_secs(60);
+            let mut shutdown_requested = false;
+
+            let process_cmd = |cmd: KbCommand,
+                               hk_state: &mut HotkeyBrightnessState,
+                               target_known: &mut bool,
+                               lock_kb: &mut bool,
+                               idle_sec: &mut u32,
+                               dimmed: &mut bool,
+                               hw_partially_dimmed: &mut bool,
+                               last_local_write: &mut Instant,
+                               last_heartbeat: &mut Instant|
+             -> bool {
+                match cmd {
+                    KbCommand::Shutdown => return true,
+                    KbCommand::SetTarget { percent, lock, banner } => {
+                        let pct = percent.min(100);
+                        hk_state.sync_target(pct);
+                        *target_known = true;
+                        *lock_kb = lock;
+                        *last_local_write = Instant::now();
+                        let tok = read_token();
+                        match ipc_call(IpcRequest::SetKbLight { token: tok, percent: pct, lock }) {
+                            Ok(r) if r.ok => {
+                                *dimmed = false;
+                                *hw_partially_dimmed = false;
+                                let _ = ui_tx.send(KbUiUpdate::TargetApplied {
+                                    percent: pct,
+                                    lock,
+                                    cfg: r.config,
+                                    banner: Some(banner),
+                                    from_hotkey: false,
+                                });
+                                poll_now.store(true, Ordering::SeqCst);
+                            }
+                            Ok(r) => {
+                                let _ = ui_tx.send(KbUiUpdate::ErrorBanner(r.error));
+                            }
+                            Err(e) => {
+                                let _ = ui_tx.send(KbUiUpdate::ErrorBanner(e));
+                            }
+                        }
+                        ctx.request_repaint();
+                    }
+                    KbCommand::SetIdleSec { idle_sec: new_sec, banner } => {
+                        *idle_sec = new_sec;
+                        *last_local_write = Instant::now();
+                        let tok = read_token();
+                        match ipc_call(IpcRequest::SetKbIdleDim { token: tok, idle_sec: new_sec }) {
+                            Ok(r) if r.ok => {
+                                if new_sec == 0 {
+                                    *dimmed = false;
+                                    *hw_partially_dimmed = false;
+                                }
+                                let _ = ui_tx.send(KbUiUpdate::IdleSecApplied {
+                                    idle_sec: new_sec,
+                                    cfg: r.config,
+                                    banner: Some(banner),
+                                });
+                                poll_now.store(true, Ordering::SeqCst);
+                            }
+                            Ok(r) => {
+                                let _ = ui_tx.send(KbUiUpdate::ErrorBanner(r.error));
+                            }
+                            Err(e) => {
+                                let _ = ui_tx.send(KbUiUpdate::ErrorBanner(e));
+                            }
+                        }
+                        ctx.request_repaint();
+                    }
+                    KbCommand::SyncFromSnapshot {
+                        kb_target,
+                        kblight_pct,
+                        lock,
+                        idle_sec: snap_idle,
+                        dimmed: snap_dimmed,
+                    } => {
+                        if last_local_write.elapsed() >= Duration::from_secs(3) {
+                            *lock_kb = lock;
+                            *idle_sec = snap_idle;
+                            let was_dimmed = *dimmed;
+                            apply_kb_snapshot_sync(
+                                hk_state,
+                                target_known,
+                                dimmed,
+                                kb_target,
+                                kblight_pct,
+                                snap_dimmed,
+                            );
+                            if !was_dimmed && *dimmed {
+                                *last_heartbeat = Instant::now();
+                            }
+                        }
+                    }
+                    KbCommand::Hotkey(hk) => {
+                        if !*target_known {
+                            let tok = read_token();
+                            if let Ok(r) = ipc_call(IpcRequest::Snapshot { token: tok }) {
+                                if let Some(s) = r.snapshot {
+                                    let safe_cur = s
+                                        .kb_target
+                                        .or_else(|| (!s.kb_idle_dimmed).then_some(s.kblight_pct).flatten());
+                                    if let Some(cur) = safe_cur {
+                                        hk_state.sync_target(cur);
+                                        *target_known = true;
+                                    }
+                                }
+                            }
+                        }
+                        let was_known = *target_known;
+                        let old_pct = hk_state.target;
+                        let new_pct = hk_state.apply(hk);
+                        *target_known = true;
+                        // Skip redundant IPC + config.toml write when clamped at 0% / 100% boundary while not dimmed
+                        if !*dimmed && !*hw_partially_dimmed && was_known && new_pct == old_pct {
+                            return false;
+                        }
+                        *last_local_write = Instant::now();
+                        let tok = read_token();
+                        match ipc_call(IpcRequest::SetKbLight {
+                            token: tok,
+                            percent: new_pct,
+                            lock: *lock_kb,
+                        }) {
+                            Ok(r) if r.ok => {
+                                *dimmed = false;
+                                *hw_partially_dimmed = false;
+                                let _ = ui_tx.send(KbUiUpdate::TargetApplied {
+                                    percent: new_pct,
+                                    lock: *lock_kb,
+                                    cfg: r.config,
+                                    banner: None,
+                                    from_hotkey: true,
+                                });
+                                poll_now.store(true, Ordering::SeqCst);
+                            }
+                            Ok(r) => {
+                                let _ = ui_tx.send(KbUiUpdate::ErrorBanner(r.error));
+                            }
+                            Err(e) => {
+                                let _ = ui_tx.send(KbUiUpdate::ErrorBanner(e));
+                            }
+                        }
+                        ctx.request_repaint();
+                    }
+                }
+                false
+            };
+
+            while !stop_actor.load(Ordering::Relaxed) && !shutdown_requested {
+                match cmd_rx.recv_timeout(Duration::from_millis(250)) {
+                    Ok(cmd) => {
+                        if process_cmd(
+                            cmd,
+                            &mut hk_state,
+                            &mut target_known,
+                            &mut lock_kb,
+                            &mut idle_sec,
+                            &mut dimmed,
+                            &mut hw_partially_dimmed,
+                            &mut last_local_write,
+                            &mut last_heartbeat,
+                        ) {
+                            break;
+                        }
+                        while let Ok(next_cmd) = cmd_rx.try_recv() {
+                            if process_cmd(
+                                next_cmd,
+                                &mut hk_state,
+                                &mut target_known,
+                                &mut lock_kb,
+                                &mut idle_sec,
+                                &mut dimmed,
+                                &mut hw_partially_dimmed,
+                                &mut last_local_write,
+                                &mut last_heartbeat,
+                            ) {
+                                shutdown_requested = true;
+                                break;
+                            }
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+
+                if stop_actor.load(Ordering::Relaxed) || shutdown_requested || !target_known {
+                    continue;
+                }
+
+                let target = hk_state.target;
+                if (idle_sec == 0 || target == 0) && !dimmed && !hw_partially_dimmed {
+                    // Strictly ZERO writes when disabled or target == 0
+                    continue;
+                }
+
+                let idle_ms = hid_kb::query_user_idle_ms().unwrap_or(0);
+                let laptop = hid_kb::is_laptop_mode();
+                let action = match evaluate_idle_dim(idle_sec, target, idle_ms, laptop, dimmed) {
+                    IdleDimAction::NoOp if hw_partially_dimmed => {
+                        // Recover from a half-completed fade if user became active before final step succeeded
+                        evaluate_idle_dim(idle_sec, target, idle_ms, laptop, true)
+                    }
+                    other => other,
+                };
+                match action {
+                    IdleDimAction::NoOp => {
+                        // Refresh daemon 30s liveness lease every ~10s while dimmed (zero EC/HID I/O)
+                        if dimmed && last_heartbeat.elapsed() >= Duration::from_secs(10) {
+                            let tok = read_token();
+                            if let Ok(r) = ipc_call(IpcRequest::KbIdleHeartbeat { token: tok }) {
+                                if r.ok {
+                                    last_heartbeat = Instant::now();
+                                }
+                            }
+                        }
+                    }
+                    IdleDimAction::ClearDimmedNoWrite => {
+                        dimmed = false;
+                        hw_partially_dimmed = false;
+                    }
+                    IdleDimAction::FadeToZero => {
+                        let steps = compute_fade_steps(target, 0, 5);
+                        let mut woke_mid_fade = false;
+                        let mut aborted_by_external = false;
+                        let mut final_ok = false;
+                        for (idx, pct) in steps.iter().copied().enumerate() {
+                            if stop_actor.load(Ordering::Relaxed) || shutdown_requested {
+                                break;
+                            }
+                            if idx > 0 {
+                                if hid_kb::is_laptop_mode()
+                                    && hid_kb::query_user_idle_ms().unwrap_or(u64::MAX) < 500
+                                {
+                                    woke_mid_fade = true;
+                                    break;
+                                }
+                                while let Ok(urgent) = cmd_rx.try_recv() {
+                                    enum UrgentKind {
+                                        Shutdown,
+                                        Sync,
+                                        ExternalWrite,
+                                        IdleSec(u32),
+                                    }
+                                    let kind = match &urgent {
+                                        KbCommand::Shutdown => UrgentKind::Shutdown,
+                                        KbCommand::SyncFromSnapshot { .. } => UrgentKind::Sync,
+                                        KbCommand::SetTarget { .. } | KbCommand::Hotkey(_) => {
+                                            UrgentKind::ExternalWrite
+                                        }
+                                        KbCommand::SetIdleSec { idle_sec: s, .. } => {
+                                            UrgentKind::IdleSec(*s)
+                                        }
+                                    };
+                                    if process_cmd(
+                                        urgent,
+                                        &mut hk_state,
+                                        &mut target_known,
+                                        &mut lock_kb,
+                                        &mut idle_sec,
+                                        &mut dimmed,
+                                        &mut hw_partially_dimmed,
+                                        &mut last_local_write,
+                                        &mut last_heartbeat,
+                                    ) {
+                                        shutdown_requested = true;
+                                        break;
+                                    }
+                                    match kind {
+                                        UrgentKind::Shutdown => {
+                                            shutdown_requested = true;
+                                            break;
+                                        }
+                                        UrgentKind::Sync => {}
+                                        UrgentKind::ExternalWrite => {
+                                            aborted_by_external = true;
+                                            break;
+                                        }
+                                        UrgentKind::IdleSec(0) => {
+                                            aborted_by_external = true;
+                                            break;
+                                        }
+                                        UrgentKind::IdleSec(new_sec) => {
+                                            let cur_idle = hid_kb::query_user_idle_ms().unwrap_or(0);
+                                            let cur_lap = hid_kb::is_laptop_mode();
+                                            let still_dim = !cur_lap
+                                                || cur_idle >= (new_sec as u64).saturating_mul(1000);
+                                            if !still_dim {
+                                                woke_mid_fade = true;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                                if shutdown_requested || aborted_by_external || woke_mid_fade {
+                                    break;
+                                }
+                            }
+                            let is_last = idx + 1 == steps.len();
+                            let tok = read_token();
+                            let ok = matches!(
+                                ipc_call(IpcRequest::SetKbEphemeral {
+                                    token: tok,
+                                    percent: pct,
+                                    dimmed: true,
+                                    sync_driver: is_last,
+                                }),
+                                Ok(r) if r.ok
+                            );
+                            if ok {
+                                hw_partially_dimmed = true;
+                                if is_last {
+                                    final_ok = true;
+                                }
+                            }
+                            if !is_last {
+                                thread::sleep(Duration::from_millis(50));
+                            }
+                        }
+
+                        if shutdown_requested || stop_actor.load(Ordering::Relaxed) {
+                            break;
+                        } else if aborted_by_external {
+                            // External SetTarget / Hotkey / SetIdleSec(0) already finalized state
+                        } else if woke_mid_fade {
+                            if hw_partially_dimmed && hk_state.target > 0 {
+                                let tok = read_token();
+                                let ok = matches!(
+                                    ipc_call(IpcRequest::SetKbEphemeral {
+                                        token: tok,
+                                        percent: hk_state.target,
+                                        dimmed: false,
+                                        sync_driver: true,
+                                    }),
+                                    Ok(r) if r.ok
+                                );
+                                if ok {
+                                    dimmed = false;
+                                    hw_partially_dimmed = false;
+                                    last_local_write = Instant::now();
+                                } else {
+                                    // Keep dimmed = true so next 250ms tick retries restoration
+                                    dimmed = true;
+                                    last_heartbeat = Instant::now();
+                                }
+                            }
+                        } else if final_ok {
+                            dimmed = true;
+                            hw_partially_dimmed = false;
+                            last_heartbeat = Instant::now();
+                            last_local_write = Instant::now();
+                        }
+                        poll_now.store(true, Ordering::SeqCst);
+                        ctx.request_repaint();
+                    }
+                    IdleDimAction::FadeToTarget(restore_pct) => {
+                        let steps = compute_fade_steps(0, restore_pct, 5);
+                        let mut aborted_by_external = false;
+                        let mut final_ok = false;
+                        for (idx, pct) in steps.iter().copied().enumerate() {
+                            if stop_actor.load(Ordering::Relaxed) || shutdown_requested {
+                                break;
+                            }
+                            if idx > 0 {
+                                while let Ok(urgent) = cmd_rx.try_recv() {
+                                    let aborts = matches!(
+                                        urgent,
+                                        KbCommand::Shutdown
+                                            | KbCommand::SetTarget { .. }
+                                            | KbCommand::Hotkey(_)
+                                            | KbCommand::SetIdleSec { idle_sec: 0, .. }
+                                    );
+                                    if process_cmd(
+                                        urgent,
+                                        &mut hk_state,
+                                        &mut target_known,
+                                        &mut lock_kb,
+                                        &mut idle_sec,
+                                        &mut dimmed,
+                                        &mut hw_partially_dimmed,
+                                        &mut last_local_write,
+                                        &mut last_heartbeat,
+                                    ) {
+                                        shutdown_requested = true;
+                                        break;
+                                    }
+                                    if aborts {
+                                        aborted_by_external = true;
+                                        break;
+                                    }
+                                }
+                                if shutdown_requested || aborted_by_external {
+                                    break;
+                                }
+                            }
+                            let is_last = idx + 1 == steps.len();
+                            let tok = read_token();
+                            let ok = matches!(
+                                ipc_call(IpcRequest::SetKbEphemeral {
+                                    token: tok,
+                                    percent: pct,
+                                    dimmed: !is_last,
+                                    sync_driver: is_last,
+                                }),
+                                Ok(r) if r.ok
+                            );
+                            if is_last && ok {
+                                final_ok = true;
+                            }
+                            if !is_last {
+                                thread::sleep(Duration::from_millis(50));
+                            }
+                        }
+
+                        if shutdown_requested || stop_actor.load(Ordering::Relaxed) {
+                            break;
+                        } else if !aborted_by_external && final_ok {
+                            dimmed = false;
+                            hw_partially_dimmed = false;
+                            last_local_write = Instant::now();
+                        }
+                        poll_now.store(true, Ordering::SeqCst);
+                        ctx.request_repaint();
+                    }
+                }
+            }
+
+            // Failsafe on GUI exit: never leave keyboard stuck dimmed after closing tray app
+            if (dimmed || hw_partially_dimmed) && target_known && hk_state.target > 0 {
+                let tok = read_token();
+                let _ = ipc_call(IpcRequest::SetKbEphemeral {
+                    token: tok,
+                    percent: hk_state.target,
+                    dimmed: false,
+                    sync_driver: true,
+                });
+            }
+        });
+
+        Self {
+            stop,
+            tx: Some(cmd_tx),
+            ui_rx,
+            handle: Some(handle),
+        }
+    }
+
+    fn send(&self, cmd: KbCommand) {
+        if let Some(ref tx) = self.tx {
+            let _ = tx.send(cmd);
+        }
+    }
+
+    fn try_recv_ui(&self) -> Option<KbUiUpdate> {
+        self.ui_rx.try_recv().ok()
+    }
+}
+
 struct ChrultrabookApp {
     lang: Lang,
     theme_mode: ThemeMode,
@@ -297,6 +847,7 @@ struct ChrultrabookApp {
     last_viewport_size: Vec2,
     icons_applied: bool,
     poller: BgPoller,
+    kb_ctrl: KbController,
     tab: NavTab,
     tab_anim_start: Instant,
     tab_slide_dir: f32,
@@ -319,6 +870,8 @@ struct ChrultrabookApp {
     rename_focus_once: bool,
     kb_slider: u8,
     kb_synced: bool,
+    kb_slider_dragging: bool,
+    kb_last_edit: Instant,
     sustain_lower: i32,
     sustain_upper: i32,
     batt_mode_idx: usize,
@@ -367,6 +920,16 @@ impl ChrultrabookApp {
             tray.window_visible.clone(),
             tray.want_quit.clone(),
         );
+        let kb_ctrl = KbController::start(
+            cc.egui_ctx.clone(),
+            tray.want_quit.clone(),
+            poller.poll_now.clone(),
+            init_cfg.keyboard_backlight,
+            init_cfg.keyboard_backlight_lock,
+            init_cfg.keyboard_backlight_idle_sec,
+        );
+        let init_kb_slider = init_cfg.keyboard_backlight.unwrap_or(50);
+        let init_kb_synced = init_cfg.keyboard_backlight.is_some();
         let mut app = Self {
             lang,
             theme_mode,
@@ -378,6 +941,7 @@ impl ChrultrabookApp {
             last_viewport_size: Vec2::ZERO,
             icons_applied: false,
             poller,
+            kb_ctrl,
             tab: NavTab::Home,
             tab_anim_start: Instant::now(),
             tab_slide_dir: 1.0,
@@ -398,8 +962,10 @@ impl ChrultrabookApp {
             renaming_profile: None,
             rename_draft: String::new(),
             rename_focus_once: false,
-            kb_slider: 50,
-            kb_synced: false,
+            kb_slider: init_kb_slider,
+            kb_synced: init_kb_synced,
+            kb_slider_dragging: false,
+            kb_last_edit: Instant::now() - Duration::from_secs(10),
             sustain_lower: 75,
             sustain_upper: 80,
             batt_mode_idx: 0,
@@ -555,6 +1121,53 @@ impl ChrultrabookApp {
         self.poller.trigger();
     }
 
+    fn drain_kb_updates(&mut self) {
+        while let Some(ev) = self.kb_ctrl.try_recv_ui() {
+            match ev {
+                KbUiUpdate::TargetApplied { percent, lock, cfg, banner, from_hotkey } => {
+                    self.cfg.keyboard_backlight = Some(percent);
+                    self.cfg.keyboard_backlight_lock = lock;
+                    if !self.kb_slider_dragging {
+                        self.kb_slider = percent;
+                        self.kb_synced = true;
+                    }
+                    if let Some(c) = cfg {
+                        if !self.cfg_dirty {
+                            self.cfg = c;
+                        }
+                    }
+                    if from_hotkey {
+                        self.snap.kb_target = Some(percent);
+                        self.snap.kblight_pct = Some(percent);
+                        self.snap.kb_idle_dimmed = false;
+                        self.kb_last_edit = Instant::now();
+                    }
+                    if let Some(b) = banner {
+                        self.set_banner(b);
+                    }
+                }
+                KbUiUpdate::IdleSecApplied { idle_sec, cfg, banner } => {
+                    self.cfg.keyboard_backlight_idle_sec = idle_sec;
+                    self.snap.kb_idle_sec = idle_sec;
+                    if idle_sec == 0 {
+                        self.snap.kb_idle_dimmed = false;
+                    }
+                    if let Some(c) = cfg {
+                        if !self.cfg_dirty {
+                            self.cfg = c;
+                        }
+                    }
+                    if let Some(b) = banner {
+                        self.set_banner(b);
+                    }
+                }
+                KbUiUpdate::ErrorBanner(e) => {
+                    self.set_banner(e);
+                }
+            }
+        }
+    }
+
     fn drain_bg_poll(&mut self) {
         let Some(outcome) = self.poller.take() else { return; };
         self.last_poll = Instant::now();
@@ -562,19 +1175,32 @@ impl ChrultrabookApp {
         match outcome.result {
             Ok(resp) if resp.ok => {
                 if let Some(snap) = resp.snapshot {
-                    if !self.kb_synced {
-                        if snap.kb_locked {
-                            if let Some(t) = snap.kb_target {
+                    let can_sync_kb = !self.kb_slider_dragging
+                        && self.kb_last_edit.elapsed() >= Duration::from_secs(2);
+                    if can_sync_kb {
+                        if let Some(t) = snap.kb_target {
+                            if self.kb_slider != t || !self.kb_synced {
                                 self.kb_slider = t;
                                 self.kb_synced = true;
                             }
-                        }
-                        if !self.kb_synced {
+                            self.cfg.keyboard_backlight = Some(t);
+                        } else if !self.kb_synced && !snap.kb_idle_dimmed {
                             if let Some(kb) = snap.kblight_pct {
                                 self.kb_slider = kb;
                                 self.kb_synced = true;
                             }
                         }
+                        if !self.cfg_dirty {
+                            self.cfg.keyboard_backlight_lock = snap.kb_locked;
+                            self.cfg.keyboard_backlight_idle_sec = snap.kb_idle_sec;
+                        }
+                        self.kb_ctrl.send(KbCommand::SyncFromSnapshot {
+                            kb_target: snap.kb_target,
+                            kblight_pct: (!snap.kb_idle_dimmed).then_some(snap.kblight_pct).flatten(),
+                            lock: snap.kb_locked,
+                            idle_sec: snap.kb_idle_sec,
+                            dimmed: snap.kb_idle_dimmed,
+                        });
                     }
                     if !self.batt_synced && snap.charge_control.supported {
                         self.batt_mode_idx = match snap.charge_control.mode.as_str() {
@@ -820,7 +1446,7 @@ impl ChrultrabookApp {
             if goto_curves { self.switch_tab(NavTab::CustomFan); }
 
             ui.add_space(6.0);
-            self.draw_interactive_curve_canvas(ui, p, 218.0);
+            self.draw_interactive_curve_canvas(ui, p, 178.0);
         });
 
         ui.add_space(10.0);
@@ -851,67 +1477,100 @@ impl ChrultrabookApp {
                     ui.add_space(8.0);
                 }
                 ui.columns(2, |gcols| {
-                    draw_sparkline_h(&mut gcols[0], p, &self.temp_history, 25.0, 95.0, p.amber, "°C", 74.0);
-                    draw_sparkline_h(&mut gcols[1], p, &self.rpm_history, 0.0, 6500.0, p.blue, "RPM", 74.0);
+                    draw_sparkline_h(&mut gcols[0], p, &self.temp_history, 25.0, 95.0, p.amber, "°C", 82.0);
+                    draw_sparkline_h(&mut gcols[1], p, &self.rpm_history, 0.0, 6500.0, p.blue, "RPM", 82.0);
                 });
             });
 
-            // Right: Quick Hardware Controls (Keyboard Brightness + Manual Fixed Duty + Battery Glance)
+            // Right: Quick Hardware Controls (Keyboard Brightness + Auto-dim + Manual Fixed Duty + Battery Glance)
             full_card(&mut cols[1], p, |ui| {
+                ui.spacing_mut().item_spacing.y = 5.0;
                 ui.label(RichText::new(l.t("快捷硬件控制", "Quick Controls")).size(13.5).strong().color(p.text_primary));
-                ui.add_space(8.0);
+                ui.add_space(2.0);
 
-                // Keyboard brightness + persistent anti-reset Lock toggle
+                // Keyboard brightness + persistent anti-reset Lock toggle (100% async non-blocking IPC)
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(l.t("键盘背光", "Keyboard Light")).size(12.5).color(p.text_secondary));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(RichText::new(format!("{}%", self.kb_slider)).size(12.5).strong().color(p.blue));
+                        let pct_col = if self.snap.kb_idle_dimmed { p.text_muted } else { p.blue };
+                        ui.label(RichText::new(format!("{}%", self.kb_slider)).size(12.5).strong().color(pct_col));
                         ui.add_space(6.0);
                         let mut lock_kb = self.cfg.keyboard_backlight_lock;
                         let lock_lbl = RichText::new(l.t("锁定", "Lock")).size(11.0).color(if lock_kb { p.green } else { p.text_muted });
                         if ui.checkbox(&mut lock_kb, lock_lbl).changed() {
                             self.cfg.keyboard_backlight_lock = lock_kb;
-                            let tok = read_token();
-                            match ipc_call(IpcRequest::SetKbLight { token: tok, percent: self.kb_slider, lock: lock_kb }) {
-                                Ok(r) if r.ok => {
-                                    if let Some(c) = r.config { self.cfg = c; }
-                                    self.set_banner(if lock_kb {
-                                        match l {
-                                            Lang::Zh => format!("键盘背光已锁定在 {}%（防唤醒重亮）", self.kb_slider),
-                                            Lang::En => format!("Keyboard light locked at {}%", self.kb_slider),
-                                        }
-                                    } else {
-                                        l.t("已解除键盘背光锁定", "Keyboard light lock disabled").to_string()
-                                    });
+                            self.kb_last_edit = Instant::now();
+                            let banner = if lock_kb {
+                                match l {
+                                    Lang::Zh => format!("键盘背光已锁定在 {}%（防唤醒重亮）", self.kb_slider),
+                                    Lang::En => format!("Keyboard light locked at {}%", self.kb_slider),
                                 }
-                                Ok(r) => self.set_banner(r.error),
-                                Err(e) => self.set_banner(e),
-                            }
+                            } else {
+                                l.t("已解除键盘背光锁定", "Keyboard light lock disabled").to_string()
+                            };
+                            self.kb_ctrl.send(KbCommand::SetTarget {
+                                percent: self.kb_slider,
+                                lock: lock_kb,
+                                banner,
+                            });
                         }
                     });
                 });
                 ui.horizontal(|ui| {
-                    let w = (ui.available_width() - 72.0).max(100.0);
+                    let w = (ui.available_width() - 68.0).max(100.0);
                     ui.spacing_mut().slider_width = w;
                     let sl = ui.add(egui::Slider::new(&mut self.kb_slider, 0..=100).step_by(10.0).show_value(false));
-                    if sl.drag_stopped() || (sl.changed() && !sl.dragged()) || subtle_button(ui, p, l.t("应用", "Set")).clicked() {
-                        let tok = read_token();
+                    self.kb_slider_dragging = sl.dragged();
+                    if sl.drag_stopped() || (sl.changed() && !sl.dragged()) || compact_subtle_button(ui, p, l.t("应用", "Set")).clicked() {
                         let lock_kb = self.cfg.keyboard_backlight_lock;
-                        match ipc_call(IpcRequest::SetKbLight { token: tok, percent: self.kb_slider, lock: lock_kb }) {
-                            Ok(r) if r.ok => {
-                                if let Some(c) = r.config { self.cfg = c; }
-                                self.set_banner(match l {
-                                    Lang::Zh => format!("键盘背光已设至 {}%{}", self.kb_slider, if lock_kb { "（已持久锁定）" } else { "" }),
-                                    Lang::En => format!("Keyboard brightness set to {}%{}", self.kb_slider, if lock_kb { " (locked)" } else { "" }),
-                                });
-                            }
-                            Ok(r) => self.set_banner(r.error),
-                            Err(e) => self.set_banner(e),
-                        }
+                        self.kb_last_edit = Instant::now();
+                        let banner = match l {
+                            Lang::Zh => format!("键盘背光已设至 {}%{}", self.kb_slider, if lock_kb { "（已持久锁定）" } else { "" }),
+                            Lang::En => format!("Keyboard brightness set to {}%{}", self.kb_slider, if lock_kb { " (locked)" } else { "" }),
+                        };
+                        self.kb_ctrl.send(KbCommand::SetTarget {
+                            percent: self.kb_slider,
+                            lock: lock_kb,
+                            banner,
+                        });
                     }
                 });
 
-                ui.add_space(6.0);
+                // Sleek compact Auto-dim pill selector (Off / 15s / 30s / 60s) — async non-blocking IPC
+                let mut picked_idle: Option<u32> = None;
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(l.t("空闲熄灯", "Auto-dim")).size(12.0).color(p.text_muted));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        compact_pill_tray(ui, p, |ui| {
+                            for (sec, lbl, w) in [
+                                (0u32, l.t("关", "Off"), 32.0),
+                                (15u32, "15s", 34.0),
+                                (30u32, "30s", 34.0),
+                                (60u32, "60s", 34.0),
+                            ] {
+                                let active = self.cfg.keyboard_backlight_idle_sec == sec;
+                                if compact_pill(ui, p, ("kb_idle_pill", sec), lbl, active, w).clicked() && !active {
+                                    picked_idle = Some(sec);
+                                }
+                            }
+                        });
+                    });
+                });
+                if let Some(sec) = picked_idle {
+                    self.cfg.keyboard_backlight_idle_sec = sec;
+                    self.kb_last_edit = Instant::now();
+                    let banner = if sec == 0 {
+                        l.t("已关闭键盘背光空闲自动熄灯", "Keyboard auto-dim disabled").to_string()
+                    } else {
+                        match l {
+                            Lang::Zh => format!("键盘背光空闲自动熄灯已设为 {sec} 秒"),
+                            Lang::En => format!("Keyboard auto-dim set to {sec}s"),
+                        }
+                    };
+                    self.kb_ctrl.send(KbCommand::SetIdleSec { idle_sec: sec, banner });
+                }
+
+                ui.add_space(3.0);
                 // Manual fixed duty
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(l.t("手动定速", "Manual Duty")).size(12.5).color(p.text_secondary));
@@ -920,17 +1579,17 @@ impl ChrultrabookApp {
                     });
                 });
                 ui.horizontal(|ui| {
-                    let w = (ui.available_width() - 72.0).max(100.0);
+                    let w = (ui.available_width() - 68.0).max(100.0);
                     ui.spacing_mut().slider_width = w;
                     let mut fixed = self.cfg.fixed_duty;
                     let sl = ui.add(egui::Slider::new(&mut fixed, 0..=100).show_value(false));
                     if sl.changed() { self.cfg.fixed_duty = fixed; }
-                    if sl.drag_stopped() || subtle_button(ui, p, l.t("定速", "Fix")).clicked() {
+                    if sl.drag_stopped() || compact_subtle_button(ui, p, l.t("定速", "Fix")).clicked() {
                         self.set_mode("fixed", Some(self.cfg.fixed_duty), None);
                     }
                 });
 
-                ui.add_space(8.0);
+                ui.add_space(4.0);
                 // Battery & USB-C PROCHOT glance bar
                 if let Some(ref b) = self.snap.battery {
                     let pwr = &self.snap.charger_power;
@@ -957,7 +1616,7 @@ impl ChrultrabookApp {
                         .fill(p.subtle)
                         .stroke(Stroke::new(1.0_f32, if prochot_bad { p.rose } else { p.border_subtle }))
                         .corner_radius(CornerRadius::same(7))
-                        .inner_margin(egui::Margin::symmetric(10, 6))
+                        .inner_margin(egui::Margin::symmetric(10, 5))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             ui.horizontal(|ui| {
@@ -1808,10 +2467,17 @@ impl ChrultrabookApp {
     }
 }
 
+impl Drop for ChrultrabookApp {
+    fn drop(&mut self) {
+        self.tray.want_quit.store(true, Ordering::SeqCst);
+    }
+}
+
 impl eframe::App for ChrultrabookApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // 1) Non-blocking drain of background telemetry poller (0.0ms UI stall)
+        // 1) Non-blocking drain of background telemetry poller & Session-1 KB hotkey/idle actor (0.0ms UI stall)
         self.drain_bg_poll();
+        self.drain_kb_updates();
 
         // 2) Instant-settle on viewport maximize/restore/resize
         let cur_vp = ctx.screen_rect().size();
@@ -1842,6 +2508,7 @@ impl eframe::App for ChrultrabookApp {
                 tray::platform::hide_app_window(ctx, &self.tray);
                 return;
             }
+            self.tray.want_quit.store(true, Ordering::SeqCst);
         }
 
         let pending = self.tray.pending_mode.lock().ok().and_then(|mut pm| pm.take());
@@ -1961,6 +2628,48 @@ fn subtle_button(ui: &mut egui::Ui, p: &Palette, text: &str) -> egui::Response {
             .corner_radius(CornerRadius::same(7))
             .min_size(Vec2::new(56.0, 28.0)),
     )
+}
+
+fn compact_subtle_button(ui: &mut egui::Ui, p: &Palette, text: &str) -> egui::Response {
+    ui.add(
+        egui::Button::new(RichText::new(text).size(12.0).color(p.text_primary))
+            .fill(p.subtle)
+            .stroke(Stroke::new(1.0_f32, p.border_strong))
+            .corner_radius(CornerRadius::same(6))
+            .min_size(Vec2::new(52.0, 24.0)),
+    )
+}
+
+fn compact_pill(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    id_salt: impl std::hash::Hash,
+    text: &str,
+    active: bool,
+    width: f32,
+) -> egui::Response {
+    let (_, rect) = ui.allocate_space(Vec2::new(width.max(30.0), 21.0));
+    let resp = ui.interact(rect, ui.make_persistent_id(id_salt), Sense::click());
+    let bg = if active { p.card } else if resp.hovered() { p.hover } else { Color32::TRANSPARENT };
+    ui.painter().rect_filled(rect, CornerRadius::same(5), bg);
+    if active {
+        ui.painter().rect_stroke(rect, CornerRadius::same(5), Stroke::new(1.0_f32, p.border_strong), egui::StrokeKind::Inside);
+    }
+    let tc = if active { p.blue } else if resp.hovered() { p.text_primary } else { p.text_muted };
+    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, text, egui::FontId::proportional(11.0), tc);
+    resp
+}
+
+fn compact_pill_tray(ui: &mut egui::Ui, p: &Palette, add_contents: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::new()
+        .fill(p.canvas)
+        .stroke(Stroke::new(1.0_f32, p.border_subtle))
+        .corner_radius(CornerRadius::same(7))
+        .inner_margin(egui::Margin::same(2))
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), add_contents);
+        });
 }
 
 fn segmented_pill(ui: &mut egui::Ui, p: &Palette, text: &str, active: bool, width: f32) -> egui::Response {

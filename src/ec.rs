@@ -299,10 +299,40 @@ impl CrosEc {
         }
     }
 
-    pub fn set_keyboard_backlight(&self, percent: u8) -> Result<(), EcError> {
+    /// Writes directly to ChromeOS EC via EC_CMD_PWM_SET_KEYBOARD_BACKLIGHT (0x0023) without
+    /// touching `croskblight.sys` (used for smooth intermediate fade steps or direct fallback).
+    pub fn set_keyboard_backlight_direct_ec(&self, percent: u8) -> Result<(), EcError> {
         let pct = percent.min(100);
         self.inner.xcmd(EC_CMD_PWM_SET_KEYBOARD_BACKLIGHT, 0, &[pct], 0)?;
         Ok(())
+    }
+
+    /// Sets keyboard backlight brightness (`0..=100`).
+    /// On Windows, writes through `croskblight.sys` HID Output Report FIRST so kernel
+    /// `DevContext->currentBrightness` stays 100% synced across S0ix sleep/resume, then
+    /// verifies/falls back to direct `EC_CMD_PWM_SET_KEYBOARD_BACKLIGHT` so both stay aligned.
+    pub fn set_keyboard_backlight(&self, percent: u8) -> Result<(), EcError> {
+        let pct = percent.min(100);
+        #[cfg(windows)]
+        {
+            match crate::hid_kb::croskblight_set(pct) {
+                Ok(()) => {
+                    // Verify EC matches; if EC somehow disagrees, sync EC directly too.
+                    if self.get_keyboard_backlight() != Some(pct) {
+                        let _ = self.set_keyboard_backlight_direct_ec(pct);
+                    }
+                    return Ok(());
+                }
+                Err(_hid_err) => {
+                    // Fallback to direct EC write if croskblight.sys is unavailable/busy
+                    return self.set_keyboard_backlight_direct_ec(pct);
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            self.set_keyboard_backlight_direct_ec(pct)
+        }
     }
 
     pub fn get_charge_control(&self) -> ChargeControlState {

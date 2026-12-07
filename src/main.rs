@@ -3,7 +3,7 @@ mod win_service;
 
 use crosec_fan::config::{Config, FanControllerState};
 use crosec_fan::ec::{CrosEc, ThermalSnapshot};
-use crosec_fan::ipc::{spawn_ipc_server, wake_ipc_server, SharedDaemonState};
+use crosec_fan::ipc::{is_kb_idle_lease_expired, spawn_ipc_server, wake_ipc_server, SharedDaemonState};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -57,6 +57,8 @@ pub fn run_daemon_loop(cfg_path: PathBuf, stop_flag: Arc<AtomicBool>, force_resy
         cached_snapshot: Mutex::new(None),
         prochot_heals: AtomicU32::new(0),
         last_prochot_heal: Mutex::new(String::new()),
+        kb_idle_dimmed: AtomicBool::new(false),
+        kb_idle_lease_until: Mutex::new(None),
     });
     spawn_ipc_server(shared.clone(), stop_flag.clone());
 
@@ -66,6 +68,7 @@ pub fn run_daemon_loop(cfg_path: PathBuf, stop_flag: Arc<AtomicBool>, force_resy
     let mut last_prochot_check = Instant::now() - Duration::from_secs(3600);
     let mut last_prochot_heal_at = Instant::now() - Duration::from_secs(3600);
     let mut last_wall = SystemTime::now();
+    let mut first_kb_sync = true;
 
     while !stop_flag.load(Ordering::Relaxed) {
         let cur_mtime = file_mtime_secs(&cfg_path);
@@ -132,16 +135,41 @@ pub fn run_daemon_loop(cfg_path: PathBuf, stop_flag: Arc<AtomicBool>, force_resy
                     }
                 }
 
-                // 1) Persistent Keyboard Backlight Lock: prevents Chrome EC / crosecservice / wake from turning 0% back on
+                // 1) Persistent Keyboard Backlight Lock + 30s Idle-Dim Liveness Lease Failsafe:
+                //    Syncs both croskblight.sys & EC across boot/wake; yields while GUI holds a fresh
+                //    `kb_idle_dimmed` lease, and auto-recovers within 30s if GUI crashes or is killed.
                 if let Some(ref ec) = *ec_guard {
-                    if cfg.keyboard_backlight_lock {
+                    let mut is_idle_dimmed = shared.kb_idle_dimmed.load(Ordering::Acquire);
+                    let mut lease_expired = false;
+                    if is_idle_dimmed {
+                        let lease_until = *shared.kb_idle_lease_until.lock().unwrap();
+                        if is_kb_idle_lease_expired(is_idle_dimmed, lease_until, Instant::now()) {
+                            shared.kb_idle_dimmed.store(false, Ordering::SeqCst);
+                            *shared.kb_idle_lease_until.lock().unwrap() = None;
+                            if let Ok(mut cs) = shared.cached_snapshot.lock() { *cs = None; }
+                            is_idle_dimmed = false;
+                            lease_expired = true;
+                        }
+                    }
+
+                    if lease_expired {
+                        if let Some(want_kb) = cfg.keyboard_backlight {
+                            let _ = ec.set_keyboard_backlight(want_kb);
+                        }
+                    } else if cfg.keyboard_backlight_lock && !is_idle_dimmed {
                         if let Some(want_kb) = cfg.keyboard_backlight {
                             let cur_kb = ec.get_keyboard_backlight();
-                            if resync_requested || sleep_resumed || cur_kb != Some(want_kb) {
+                            if first_kb_sync || resync_requested || sleep_resumed || cur_kb != Some(want_kb) {
                                 let _ = ec.set_keyboard_backlight(want_kb);
                             }
                         }
+                    } else if is_idle_dimmed && sleep_resumed {
+                        // System resumed while intentionally idle-dimmed with active lease: keep dark until input wakes it
+                        if ec.get_keyboard_backlight() != Some(0) {
+                            let _ = ec.set_keyboard_backlight(0);
+                        }
                     }
+                    first_kb_sync = false;
 
                     // 2) Chrome EC 150mA USB-C PD input-current collapse & EC_PROCHOT_IN_L Auto-Guard (every 4s + wake)
                     if cfg.prochot_guard_enabled
@@ -228,6 +256,9 @@ fn cmd_status(cfg_path: &Path) -> i32 {
             }
             if let Some(kb) = ec.get_keyboard_backlight() {
                 println!("KB Light   : {kb}%");
+            }
+            if let Some(drv_kb) = crosec_fan::hid_kb::croskblight_get() {
+                println!("KB Driver  : {drv_kb}%");
             }
             if let Ok(b) = ec.read_battery_info() {
                 let st = if b.charging { "Charging" } else if b.discharging { "Discharging" } else { "Idle" };
@@ -370,7 +401,7 @@ fn main() {
         }
         _ => {
             println!(
-                "crosec-fan v0.2.7 — Zero-subprocess Rust ChromeOS EC Fan Controller\n\n\
+                "crosec-fan v0.2.8 — Zero-subprocess Rust ChromeOS EC Fan Controller\n\n\
                  Usage:\n  \
                  crosec-fan status [--config <path>]       Show live EC temps, fan RPMs, battery & curve\n  \
                  crosec-fan duty <0-100>                   Set manual PWM fan duty\n  \
