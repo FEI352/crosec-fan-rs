@@ -2732,7 +2732,7 @@ fn draw_sparkline_h(ui: &mut egui::Ui, p: &Palette, data: &VecDeque<f32>, min_v:
     }
 }
 
-fn find_font_file(filenames: &[&str]) -> Option<(String, Vec<u8>)> {
+fn find_font_file(filenames: &[&str]) -> Option<(String, std::path::PathBuf)> {
     let mut search_dirs: Vec<std::path::PathBuf> = Vec::new();
     if let Ok(exe) = env::current_exe() {
         if let Some(dir) = exe.parent() {
@@ -2754,12 +2754,29 @@ fn find_font_file(filenames: &[&str]) -> Option<(String, Vec<u8>)> {
     for dir in &search_dirs {
         for name in filenames {
             let p = dir.join(name);
-            if let Ok(bytes) = fs::read(&p) {
-                return Some(((*name).to_string(), bytes));
+            if p.is_file() {
+                return Some(((*name).to_string(), p));
             }
         }
     }
     None
+}
+
+/// Cache each font file once as a leaked `'static` slice. egui's `FontData::from_static`
+/// borrows it without copying, and caching keeps repeated font-preset switches from leaking
+/// a fresh copy every time. Worst case one bounded slice per distinct font file used.
+fn cached_font_static(fname: &str, path: &std::path::Path) -> Option<&'static [u8]> {
+    static CACHE: std::sync::OnceLock<Mutex<std::collections::HashMap<String, &'static [u8]>>> =
+        std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+    let mut guard = cache.lock().ok()?;
+    if let Some(bytes) = guard.get(fname) {
+        return Some(*bytes);
+    }
+    let bytes = fs::read(path).ok()?;
+    let leaked: &'static [u8] = Box::leak(bytes.into_boxed_slice());
+    guard.insert(fname.to_string(), leaked);
+    Some(leaked)
 }
 
 fn apply_font_preset(ctx: &egui::Context, preset: FontPreset) -> Vec<String> {
@@ -2771,23 +2788,32 @@ fn apply_font_preset(ctx: &egui::Context, preset: FontPreset) -> Vec<String> {
     let fangsong_files: &[&str] = &["STFangsong.TTF", "STFangsong.ttf", "STFANGSO.TTF", "simfang.ttf"];
     let sys_files: &[&str] = &["msyh.ttc", "msyh.ttf", "simhei.ttf", "NotoSansCJK-Regular.ttc"];
 
-    // Priority chain: primary + complementary fallback (default = LXGW Neo ZhiSong -> LXGW WenKai -> System)
+    // Priority chain. Each CJK primary covers ASCII + GB2312 + kana + every UI string on its own
+    // (verified with ttf-parser). WenKai previously loaded ZhiSong as a second 10.4 MB fallback
+    // even though its 47k glyphs cover everything; drop that fallback and keep system sans only
+    // for the case where the primary file is missing.
     let chain: Vec<(&str, &[&str])> = match preset {
         FontPreset::ZhiSong => vec![("primary_zhisong", zhisong_files), ("fallback_wenkai", wenkai_files), ("fallback_sys", sys_files)],
-        FontPreset::WenKai => vec![("primary_wenkai", wenkai_files), ("fallback_zhisong", zhisong_files), ("fallback_sys", sys_files)],
+        FontPreset::WenKai => vec![("primary_wenkai", wenkai_files), ("fallback_sys", sys_files)],
         FontPreset::STFangsong => vec![("primary_fangsong", fangsong_files), ("fallback_wenkai", wenkai_files), ("fallback_sys", sys_files)],
         FontPreset::SystemSans => vec![("primary_sys", sys_files), ("fallback_wenkai", wenkai_files)],
     };
+    // WenKai loads at most one font: its primary, or system sans if the primary file is absent.
+    let max_fonts = if matches!(preset, FontPreset::WenKai) { 1 } else { 2 };
 
     let mut insert_keys: Vec<String> = Vec::new();
     for (key, candidates) in chain {
-        if let Some((fname, bytes)) = find_font_file(candidates) {
-            fonts.font_data.insert(key.to_owned(), Arc::new(egui::FontData::from_owned(bytes)));
-            insert_keys.push(key.to_owned());
-            loaded_names.push(fname);
-            // Load at most primary + 1 fallback to keep memory & startup crisp
-            if insert_keys.len() >= 2 {
-                break;
+        if let Some((fname, path)) = find_font_file(candidates) {
+            if let Some(bytes) = cached_font_static(&fname, &path) {
+                // Borrowed 'static slice -> epaint uses ab_glyph::FontRef (zero copy).
+                // FontData::from_owned would clone the whole file into ab_glyph::FontVec.
+                fonts.font_data.insert(key.to_owned(), Arc::new(egui::FontData::from_static(bytes)));
+                insert_keys.push(key.to_owned());
+                loaded_names.push(fname);
+                // Load at most primary + 1 fallback to keep memory & startup crisp
+                if insert_keys.len() >= max_fonts {
+                    break;
+                }
             }
         }
     }
@@ -2898,6 +2924,25 @@ fn main() -> eframe::Result<()> {
             create_new.instance_descriptor.backends = eframe::wgpu::Backends::DX12;
             create_new.instance_descriptor.backend_options.dx12.shader_compiler = eframe::wgpu::Dx12Compiler::Fxc;
             create_new.power_preference = eframe::wgpu::PowerPreference::LowPower;
+            // memory_hints lives on the device descriptor. Mirror egui-wgpu's default limits exactly
+            // (including max_texture_dimension_2d: 8192) but ask gpu-allocator for MemoryUsage
+            // instead of its Performance default (256 MiB device / 64 MiB host block reservations).
+            create_new.device_descriptor = Arc::new(|adapter| {
+                let base_limits = if adapter.get_info().backend == eframe::wgpu::Backend::Gl {
+                    eframe::wgpu::Limits::downlevel_webgl2_defaults()
+                } else {
+                    eframe::wgpu::Limits::default()
+                };
+                eframe::wgpu::DeviceDescriptor {
+                    label: Some("egui wgpu device"),
+                    required_features: eframe::wgpu::Features::default(),
+                    required_limits: eframe::wgpu::Limits {
+                        max_texture_dimension_2d: 8192,
+                        ..base_limits
+                    },
+                    memory_hints: eframe::wgpu::MemoryHints::MemoryUsage,
+                }
+            });
         }
     }
     let options = eframe::NativeOptions {
