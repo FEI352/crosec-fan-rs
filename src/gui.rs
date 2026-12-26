@@ -2554,35 +2554,7 @@ impl ChrultrabookApp {
         self.update_rx = Some(rx);
         let ctx = ctx.clone();
         thread::spawn(move || {
-            let out = Command::new("curl.exe")
-                .args([
-                    "-s",
-                    "-m",
-                    "15",
-                    "-H",
-                    "User-Agent: crosec-fan-rs",
-                    "https://api.github.com/repos/FEI352/crosec-fan-rs/releases/latest",
-                ])
-                .output();
-            let mut result = None;
-            if let Ok(out) = out {
-                if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&out.stdout) {
-                    let tag = value
-                        .get("tag_name")
-                        .and_then(|t| t.as_str())
-                        .unwrap_or("")
-                        .trim_start_matches('v')
-                        .to_string();
-                    let url = value
-                        .get("html_url")
-                        .and_then(|u| u.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    if !tag.is_empty() {
-                        result = Some((tag, url));
-                    }
-                }
-            }
+            let result = fetch_latest_release();
             let _ = tx.send(result);
             ctx.request_repaint();
         });
@@ -2598,7 +2570,7 @@ impl Drop for ChrultrabookApp {
 impl eframe::App for ChrultrabookApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // Give the 30 s memory logger the current page/font/scale/window so a spike is attributable.
-        let win = ctx.input(|i| i.content_rect().size());
+        let win = ctx.content_rect().size();
         let page = match (self.tab, self.fan_subtab) {
             (NavTab::Home, _) => "home",
             (NavTab::CustomFan, FanSubTab::Curves) => "fan:curves",
@@ -3102,6 +3074,81 @@ fn set_autostart_enabled(enable: bool) -> Result<(), String> {
         let _ = enable;
         Ok(())
     }
+}
+
+/// Query the latest GitHub Release of FEI352/crosec-fan-rs with curl.exe.
+///
+/// * uses the absolute curl path (a GUI-subsystem process has no console and a
+///   minimal PATH),
+/// * `--ssl-no-revoke` because schannel's CRL check fails behind fake-IP DNS
+///   (`CRYPT_E_REVOCATION_OFFLINE`) which surfaced as "network unavailable",
+/// * CREATE_NO_WINDOW so no console window flashes,
+/// * retries through the WinINET system proxy when a direct request fails.
+fn fetch_latest_release() -> Option<(String, String)> {
+    const URL: &str = "https://api.github.com/repos/FEI352/crosec-fan-rs/releases/latest";
+    let curl = if std::path::Path::new(r"C:\Windows\System32\curl.exe").is_file() {
+        r"C:\Windows\System32\curl.exe".to_string()
+    } else {
+        "curl.exe".to_string()
+    };
+    let mut attempts: Vec<Vec<String>> = vec![vec![
+        "-s".into(), "-m".into(), "15".into(), "--ssl-no-revoke".into(),
+        "-H".into(), "User-Agent: crosec-fan-rs".into(), URL.into(),
+    ]];
+    if let Some(proxy) = system_proxy_server() {
+        attempts.push(vec![
+            "-s".into(), "-m".into(), "15".into(), "--ssl-no-revoke".into(),
+            "-x".into(), format!("http://{proxy}"),
+            "-H".into(), "User-Agent: crosec-fan-rs".into(), URL.into(),
+        ]);
+    }
+    for args in attempts {
+        let mut cmd = Command::new(&curl);
+        cmd.args(&args);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        }
+        let Ok(out) = cmd.output() else { continue };
+        if !out.status.success() {
+            continue;
+        }
+        if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&out.stdout) {
+            let tag = value
+                .get("tag_name")
+                .and_then(|t| t.as_str())
+                .unwrap_or("")
+                .trim_start_matches('v')
+                .to_string();
+            let url = value
+                .get("html_url")
+                .and_then(|u| u.as_str())
+                .unwrap_or("")
+                .to_string();
+            if !tag.is_empty() {
+                return Some((tag, url));
+            }
+        }
+    }
+    None
+}
+
+/// WinINET system proxy ("host:port") when enabled, read from the registry.
+fn system_proxy_server() -> Option<String> {
+    let out = Command::new("reg.exe")
+        .args(["query", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings", "/v", "ProxyServer"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    text.lines()
+        .find(|line| line.contains("ProxyServer"))
+        .and_then(|line| line.split("REG_SZ").nth(1))
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
 }
 
 /// Thin tray-only process: Win32 Shell_NotifyIconW + IPC, no egui/wgpu.
