@@ -883,6 +883,13 @@ struct ChrultrabookApp {
     minimize_to_tray: bool,
     autostart_enabled: bool,
     ui_scale: f32,
+    /// When the GUI window became unfocused/hidden (auto-exit timer for the idle timeout).
+    gui_idle_since: Option<Instant>,
+    /// Background "check for updates" state (GitHub Releases of FEI352/crosec-fan-rs).
+    update_checking: bool,
+    update_rx: Option<mpsc::Receiver<Option<(String, String)>>>,
+    update_status: Option<String>,
+    update_url: Option<String>,
 }
 
 impl ChrultrabookApp {
@@ -977,6 +984,11 @@ impl ChrultrabookApp {
             minimize_to_tray: true,
             autostart_enabled: query_autostart_enabled(),
             ui_scale: 1.0,
+            gui_idle_since: None,
+            update_checking: false,
+            update_rx: None,
+            update_status: None,
+            update_url: None,
         };
         app.poll_snapshot();
         app
@@ -2444,6 +2456,13 @@ impl ChrultrabookApp {
             }
             ui.add_space(6.0);
             ui.checkbox(&mut self.minimize_to_tray, l.t("关闭窗口时隐藏到系统托盘", "Minimize to tray when closing window"));
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(l.t("失焦/隐藏后自动退出 GUI（秒，0=关闭）", "Auto-exit GUI when unfocused/hidden (s, 0=off)")).size(12.5).color(p.text_secondary));
+                if ui.add(egui::DragValue::new(&mut self.cfg.gui_idle_timeout_secs).range(0..=3600)).changed() {
+                    self.cfg_dirty = true;
+                }
+            });
 
             ui.add_space(12.0);
             ui.separator();
@@ -2464,6 +2483,81 @@ impl ChrultrabookApp {
                     tray::platform::hide_app_window(Some(ui.ctx()), &self.tray);
                 }
             });
+        });
+
+        ui.add_space(12.0);
+        full_card(ui, p, |ui| {
+            ui.label(RichText::new(l.t("关于与更新", "About & Updates")).size(14.5).strong().color(p.text_primary));
+            ui.add_space(10.0);
+            ui.label(RichText::new(format!("{}: v{}", l.t("当前版本", "Current version"), env!("CARGO_PKG_VERSION"))).size(13.0).color(p.text_secondary));
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                let label = if self.update_checking {
+                    l.t("检查中…", "Checking…")
+                } else {
+                    l.t("检查更新", "Check for Updates")
+                };
+                if subtle_button(ui, p, label).clicked() && !self.update_checking {
+                    self.start_update_check(ui.ctx());
+                }
+                if let Some(url) = self.update_url.clone() {
+                    if subtle_button(ui, p, l.t("打开下载页", "Open Releases")).clicked() {
+                        #[cfg(windows)]
+                        let _ = Command::new("cmd").args(["/c", "start", "", &url]).spawn();
+                    }
+                }
+            });
+            if let Some(status) = &self.update_status {
+                ui.add_space(6.0);
+                ui.label(RichText::new(status).size(12.0).color(p.text_muted));
+            }
+        });
+    }
+
+    fn start_update_check(&mut self, ctx: &egui::Context) {
+        if self.update_checking {
+            return;
+        }
+        self.update_checking = true;
+        self.update_status = Some(match self.lang {
+            Lang::Zh => "正在检查更新…".to_string(),
+            Lang::En => "Checking for updates…".to_string(),
+        });
+        let (tx, rx) = mpsc::channel();
+        self.update_rx = Some(rx);
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let out = Command::new("curl.exe")
+                .args([
+                    "-s",
+                    "-m",
+                    "15",
+                    "-H",
+                    "User-Agent: crosec-fan-rs",
+                    "https://api.github.com/repos/FEI352/crosec-fan-rs/releases/latest",
+                ])
+                .output();
+            let mut result = None;
+            if let Ok(out) = out {
+                if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&out.stdout) {
+                    let tag = value
+                        .get("tag_name")
+                        .and_then(|t| t.as_str())
+                        .unwrap_or("")
+                        .trim_start_matches('v')
+                        .to_string();
+                    let url = value
+                        .get("html_url")
+                        .and_then(|u| u.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    if !tag.is_empty() {
+                        result = Some((tag, url));
+                    }
+                }
+            }
+            let _ = tx.send(result);
+            ctx.request_repaint();
         });
     }
 }
@@ -2511,6 +2605,59 @@ impl eframe::App for ChrultrabookApp {
                 self.tray.want_quit.store(true, Ordering::SeqCst);
             } else {
                 self.tray.want_quit.store(true, Ordering::SeqCst);
+            }
+        }
+
+        // Idle auto-exit: when the window is unfocused or hidden for gui_idle_timeout_secs,
+        // hand over to the thin tray process and let this GUI process exit.
+        if self.cfg.gui_idle_timeout_secs > 0 && !self.tray.want_quit.load(Ordering::Relaxed) {
+            let (focused, interacted) = ctx.input(|i| {
+                (
+                    i.viewport().focused.unwrap_or(true),
+                    !i.events.is_empty() || i.pointer.any_down() || i.pointer.any_moved(),
+                )
+            });
+            if interacted || focused {
+                self.gui_idle_since = None;
+            } else {
+                let since = *self.gui_idle_since.get_or_insert_with(Instant::now);
+                if since.elapsed() >= Duration::from_secs(self.cfg.gui_idle_timeout_secs) {
+                    tray::platform::spawn_tray_only();
+                    self.tray.want_quit.store(true, Ordering::SeqCst);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    return;
+                }
+                ctx.request_repaint_after(Duration::from_millis(500));
+            }
+        }
+
+        // Poll the background update check result.
+        let update_result = self.update_rx.as_ref().and_then(|rx| rx.try_recv().ok());
+        if let Some(result) = update_result {
+            self.update_rx = None;
+            self.update_checking = false;
+            match result {
+                Some((tag, url)) => {
+                    if tag != env!("CARGO_PKG_VERSION") {
+                        self.update_status = Some(match self.lang {
+                            Lang::Zh => format!("发现新版本 v{tag}（当前 v{}）", env!("CARGO_PKG_VERSION")),
+                            Lang::En => format!("New version v{tag} available (current v{})", env!("CARGO_PKG_VERSION")),
+                        });
+                        self.update_url = Some(url);
+                    } else {
+                        self.update_status = Some(match self.lang {
+                            Lang::Zh => "已是最新版本".to_string(),
+                            Lang::En => "You are on the latest version".to_string(),
+                        });
+                        self.update_url = None;
+                    }
+                }
+                None => {
+                    self.update_status = Some(match self.lang {
+                        Lang::Zh => "检查更新失败（网络或 GitHub API 不可用）".to_string(),
+                        Lang::En => "Update check failed (network / GitHub API unavailable)".to_string(),
+                    });
+                }
             }
         }
 

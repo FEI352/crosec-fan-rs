@@ -97,6 +97,9 @@ pub struct Config {
     pub prochot_min_input_ma: u32,
     /// Target safe input current limit (mA) written on heal (clamped below negotiated PD max)
     pub prochot_restore_ma: u32,
+    /// Auto-exit the GUI process when its window is unfocused/hidden for this many seconds
+    /// (0 = disabled). The thin tray process keeps running.
+    pub gui_idle_timeout_secs: u64,
 }
 
 impl Default for Config {
@@ -124,6 +127,7 @@ impl Default for Config {
             prochot_guard_enabled: true,
             prochot_min_input_ma: 1000,
             prochot_restore_ma: 2850,
+            gui_idle_timeout_secs: 60,
         }
     }
 }
@@ -188,6 +192,7 @@ impl Config {
         self.poll_interval_ms = self.poll_interval_ms.clamp(500, 30_000);
         self.hysteresis_c = self.hysteresis_c.clamp(0.0, 15.0);
         self.max_step_down = self.max_step_down.clamp(1, 100);
+        self.gui_idle_timeout_secs = self.gui_idle_timeout_secs.min(3600);
         self.emergency_temp_c = self.emergency_temp_c.clamp(70.0, 105.0);
         self.keepalive_sec = self.keepalive_sec.clamp(5, 300);
         if let Some(ref mut kb) = self.keyboard_backlight {
