@@ -13,7 +13,8 @@ Zero-subprocess, zero-WebView2 **100% pure Rust** replica of Chrultrabook Tools 
 
 2. **`crosec-tools-gui.exe`** (5.6 MB) — 100% Pure Rust Native Desktop & System Tray GUI (`eframe`/`egui` + Win32 `Shell_NotifyIconW`):
    - **0 WebView2 processes, 0 Electron, 0 UAC prompts**.
-   - **Lean tray memory**: fonts are handed to egui as a borrowed `&'static [u8]` (`FontData::from_static`, no `ab_glyph` clone) and the WenKai preset loads a single CJK face; measured: WS 190.5 → 145.5 MiB after restart (trimming under ~70 MiB WS when idle), Private 179.6 → 134.9 MiB.
+   - **Lightweight tray (v0.2.11)**: `--tray` runs a thin Win32 tray process (no eframe/egui/wgpu; WS ~12 MB / Private ~2 MB); the GUI process starts on demand and exits when the window closes.
+- **Lean tray memory**: fonts are handed to egui as a borrowed `&'static [u8]` (`FontData::from_static`, no `ab_glyph` clone) and the WenKai preset loads a single CJK face; measured: WS 190.5 → 145.5 MiB after restart (trimming under ~70 MiB WS when idle), Private 179.6 → 134.9 MiB.
    - **Home**: Live SOC temp, dual fan RPM, PWM duty, 4 mode buttons (Auto / Off / Max / Custom Curve), quick Profile switcher, manual Fixed Duty slider, **Keyboard Brightness** (0–100% EC control), live Temp & Fan RPM sparkline graphs, and all EC sensor readouts.
    - **Custom Fan**: Interactive mouse-draggable fan curve editor with real-time operating point crosshair, multi-profile manager (`Balanced`, `Silent`, `Performance`, custom profiles), sensor checkboxes, and hysteresis/ramp tuning.
    - **Battery**: Live charge %, health %, voltage/current/watts, cycle count, **Battery Sustainer** (e.g. 75–80% charge limit), Battery Mode (`Normal` / `Idle` / `Discharge`), and Charge Current Limit (mA).

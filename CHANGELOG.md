@@ -1,3 +1,14 @@
+## v0.2.11 — Lightweight Tray (Phase C) + Glow Renderer + STFangsong Default — 2026-12-26
+
+### Changed
+- **Lightweight mode (Phase C)**: `--tray` now runs a thin Win32 tray-only process (`Shell_NotifyIconW` + IPC, **no eframe / egui / wgpu**). "Open" spawns the GUI process on demand (`crosec-tools-gui.exe`); closing the GUI window hands back to the tray-only process and lets the GUI process exit so its memory is released. Per-session named mutex keeps a single tray instance.
+- **Fonts**: default font preset is now `stfangsong` (system `simfang.ttf`, ~10.1 MB) instead of `wenkai` (25.9 MB); every preset now loads exactly one CJK face (fallbacks only when the primary file is missing).
+- **Renderer**: GUI uses the **glow (OpenGL)** backend again instead of wgpu DX12 — removes the ~99 MB DX12 GPU-shared commitment. (eframe 0.38.1 migration was evaluated and rejected: egui 0.38 replaces `App::update` with `App::ui` and unifies panels, a full UI rewrite.)
+
+### Measured on Dragonfly-WIN (Intel Iris Xe)
+- Tray-only process (`--tray`): **WS 11.8 MB / Private 2.0 MB** (was WS 152.2 MB / Private 141.8 MB with eframe resident).
+- GUI window open (glow): WS ~135 MB / Private ~78 MB (was WS 152 MB / Private 142 MB with wgpu).
+
 # Changelog
 
 All notable changes to `crosec-fan-rs`. Earlier release notes are also published on the GitHub Releases page.

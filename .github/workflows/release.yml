@@ -1,0 +1,53 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build (service + GUI)
+        run: cargo build --release --locked --features gui
+
+      - name: Package portable zip
+        shell: pwsh
+        run: |
+          $ver = (Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"').Matches[0].Groups[1].Value
+          New-Item -ItemType Directory -Force dist\crosec-fan-$ver | Out-Null
+          Copy-Item target\release\crosec-fan.exe dist\crosec-fan-$ver\
+          Copy-Item target\release\crosec-tools-gui.exe dist\crosec-fan-$ver\
+          Copy-Item install-windows.ps1 dist\crosec-fan-$ver\
+          Copy-Item README.md dist\crosec-fan-$ver\
+          Compress-Archive -Path dist\crosec-fan-$ver -DestinationPath "dist\crosec-fan-$ver-windows-x64.zip" -Force
+          $files = Get-ChildItem dist -Recurse -File | Where-Object { $_.Name -notlike 'SHA256SUMS*' }
+          $lines = foreach ($f in $files) {
+            $h = (Get-FileHash $f.FullName -Algorithm SHA256).Hash.ToLower()
+            $rel = $f.FullName.Substring((Resolve-Path dist).Path.Length + 1)
+            "$h  $rel"
+          }
+          $lines | Set-Content dist\SHA256SUMS.txt -Encoding ascii
+          Get-Content dist\SHA256SUMS.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: crosec-fan-windows-x64
+          path: dist/*
+
+      - name: Create GitHub release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$env:GITHUB_REF_NAME" --repo "$env:GITHUB_REPOSITORY" dist/*.zip dist/SHA256SUMS.txt --generate-notes --title "crosec-fan-rs $env:GITHUB_REF_NAME"
