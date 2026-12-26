@@ -35,5 +35,3 @@ codegen-units = 1
 strip = true
 panic = "abort"
 
-[target.'cfg(windows)'.dependencies]
-wgpu = { version = "24", optional = true, default-features = false, features = ["dx12"] }
