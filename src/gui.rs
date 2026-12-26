@@ -2570,7 +2570,7 @@ impl Drop for ChrultrabookApp {
 impl eframe::App for ChrultrabookApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // Give the 30 s memory logger the current page/font/scale/window so a spike is attributable.
-        let win = ctx.content_rect().size();
+        let win = ctx.screen_rect().size();
         let page = match (self.tab, self.fan_subtab) {
             (NavTab::Home, _) => "home",
             (NavTab::CustomFan, FanSubTab::Curves) => "fan:curves",
