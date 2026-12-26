@@ -2641,7 +2641,7 @@ impl eframe::App for ChrultrabookApp {
             let (focused, interacted) = ctx.input(|i| {
                 (
                     i.viewport().focused.unwrap_or(true),
-                    !i.events.is_empty() || i.pointer.any_down() || i.pointer.any_moved(),
+                    !i.events.is_empty() || i.pointer.any_down() || i.pointer.delta() != Vec2::ZERO,
                 )
             });
             if interacted || focused {
