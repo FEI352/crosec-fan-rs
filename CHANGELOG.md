@@ -1,4 +1,7 @@
-## v0.2.13 — Memory-log context fields — 2026-12-26
+## v0.2.13 — Memory-log context fields + update-check fix — 2026-12-26
+
+### Fixed
+- **Check for Updates failed**: `curl.exe` ran with the console window visible and schannel failed its CRL check behind fake-IP DNS (`CRYPT_E_REVOCATION_OFFLINE` → curl exit 35 → "network or GitHub API unavailable"). Now uses the absolute `C:\Windows\System32\curl.exe`, `--ssl-no-revoke`, `CREATE_NO_WINDOW`, and retries through the WinINET system proxy when a direct request fails.
 
 ### Changed
 - `logs/mem.log` lines now append `page=<home|fan:curves|fan:profiles|fan:tuning|battery|diag|settings> font=<preset> scale=<ui scale> win=<W>x<H> diag_bytes=<len>`, so a memory spike can be attributed to the active page / font preset / UI scale / window size on the next sample.
