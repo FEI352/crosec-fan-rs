@@ -8,6 +8,7 @@ use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 use std::thread;
 use std::time::Duration;
 
@@ -15,6 +16,15 @@ use crosec_fan::config::Config;
 
 /// Whether the logger writes lines (toggled from Settings).
 pub static ENABLED: AtomicBool = AtomicBool::new(true);
+
+/// Extra per-sample context set by the GUI (active page, font preset, scale, window size).
+static CONTEXT: Mutex<String> = Mutex::new(String::new());
+
+pub fn set_context(text: String) {
+    if let Ok(mut guard) = CONTEXT.lock() {
+        *guard = text;
+    }
+}
 
 pub fn set_enabled(on: bool) {
     ENABLED.store(on, Ordering::Relaxed);
@@ -54,8 +64,9 @@ fn write_line(mode: &str) -> std::io::Result<()> {
 pub fn sample_line(mode: &str) -> String {
     let (ws, private, peak) = memory_mib();
     let (handles, threads) = handle_and_thread_counts();
+    let context = CONTEXT.lock().map(|g| g.clone()).unwrap_or_default();
     format!(
-        "{} mode={} pid={} ws={:.1}MB private={:.1}MB peak_ws={:.1}MB handles={} threads={}",
+        "{} mode={} pid={} ws={:.1}MB private={:.1}MB peak_ws={:.1}MB handles={} threads={}{}",
         local_timestamp(),
         mode,
         std::process::id(),
@@ -63,7 +74,8 @@ pub fn sample_line(mode: &str) -> String {
         private,
         peak,
         handles,
-        threads
+        threads,
+        if context.is_empty() { String::new() } else { format!(" {}", context) }
     )
 }
 

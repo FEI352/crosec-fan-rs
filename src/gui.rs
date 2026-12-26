@@ -2597,6 +2597,26 @@ impl Drop for ChrultrabookApp {
 
 impl eframe::App for ChrultrabookApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Give the 30 s memory logger the current page/font/scale/window so a spike is attributable.
+        let win = ctx.input(|i| i.content_rect().size());
+        let page = match (self.tab, self.fan_subtab) {
+            (NavTab::Home, _) => "home",
+            (NavTab::CustomFan, FanSubTab::Curves) => "fan:curves",
+            (NavTab::CustomFan, FanSubTab::Profiles) => "fan:profiles",
+            (NavTab::CustomFan, FanSubTab::Tuning) => "fan:tuning",
+            (NavTab::Battery, _) => "battery",
+            (NavTab::Diagnostics, _) => "diag",
+            (NavTab::Settings, _) => "settings",
+        };
+        memlog::set_context(format!(
+            "page={} font={} scale={:.2} win={:.0}x{:.0} diag_bytes={}",
+            page,
+            self.font_preset.code(),
+            self.ui_scale,
+            win.x,
+            win.y,
+            self.diag_output.len()
+        ));
         // 1) Non-blocking drain of background telemetry poller & Session-1 KB hotkey/idle actor (0.0ms UI stall)
         self.drain_bg_poll();
         self.drain_kb_updates();

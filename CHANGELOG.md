@@ -1,3 +1,8 @@
+## v0.2.13 — Memory-log context fields — 2026-12-26
+
+### Changed
+- `logs/mem.log` lines now append `page=<home|fan:curves|fan:profiles|fan:tuning|battery|diag|settings> font=<preset> scale=<ui scale> win=<W>x<H> diag_bytes=<len>`, so a memory spike can be attributed to the active page / font preset / UI scale / window size on the next sample.
+
 ## v0.2.12 — MSVC Icon Resource + GUI Idle Auto-Exit + Version & Update Check — 2026-12-26
 
 ### Added
