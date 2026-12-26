@@ -358,23 +358,73 @@ pub mod platform {
         }
     }
 
-    pub fn show_app_window(egui_ctx: &egui::Context, ctrl: &TrayController) {
+    /// Starts the GUI process on demand (used by the thin tray-only process).
+    pub fn spawn_gui_process() {
+        if let Ok(exe) = std::env::current_exe() {
+            let _ = std::process::Command::new(exe).spawn();
+        }
+    }
+
+    /// Starts the thin tray-only process if it is not already running (the new
+    /// process exits immediately when the per-session mutex is already held).
+    pub fn spawn_tray_only() {
+        if let Ok(exe) = std::env::current_exe() {
+            let _ = std::process::Command::new(exe).arg("--tray").spawn();
+        }
+    }
+
+    /// Single-instance guard for the tray-only process: a per-session named mutex.
+    pub fn try_acquire_tray_instance() -> bool {
+        use std::sync::OnceLock;
+        static HANDLE: OnceLock<usize> = OnceLock::new();
+        const ERROR_ALREADY_EXISTS: u32 = 183;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn CreateMutexW(attrs: *const c_void, initial: i32, name: *const u16) -> *mut c_void;
+            fn GetLastError() -> u32;
+        }
+        let name = to_w("Local\\CrosEcToolsTraySingleton");
+        let h = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+        if h.is_null() {
+            return false;
+        }
+        let already = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+        let _ = HANDLE.set(h as usize);
+        !already
+    }
+
+    /// Shows the GUI window. In tray-only mode (no egui context) the GUI process
+    /// is started on demand instead of keeping eframe/wgpu resident.
+    pub fn show_app_window(egui_ctx: Option<&egui::Context>, ctrl: &TrayController) {
         let title_w = to_w(APP_WINDOW_TITLE);
-        unsafe {
-            let hwnd = FindWindowW(std::ptr::null(), title_w.as_ptr());
-            if !hwnd.is_null() {
+        let hwnd = unsafe { FindWindowW(std::ptr::null(), title_w.as_ptr()) };
+        if !hwnd.is_null() {
+            unsafe {
                 ShowWindow(hwnd, SW_SHOW);
                 ShowWindow(hwnd, SW_RESTORE);
                 SetForegroundWindow(hwnd);
             }
+            ctrl.window_visible.store(true, Ordering::SeqCst);
+            if let Some(ctx) = egui_ctx {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                ctx.request_repaint();
+            }
+            return;
+        }
+        if egui_ctx.is_none() {
+            spawn_gui_process();
+            return;
         }
         ctrl.window_visible.store(true, Ordering::SeqCst);
-        egui_ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-        egui_ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-        egui_ctx.request_repaint();
+        if let Some(ctx) = egui_ctx {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            ctx.request_repaint();
+        }
     }
 
-    pub fn hide_app_window(egui_ctx: &egui::Context, ctrl: &TrayController) {
+    pub fn hide_app_window(egui_ctx: Option<&egui::Context>, ctrl: &TrayController) {
         ctrl.window_visible.store(false, Ordering::SeqCst);
         let title_w = to_w(APP_WINDOW_TITLE);
         unsafe {
@@ -383,12 +433,14 @@ pub mod platform {
                 ShowWindow(hwnd, SW_HIDE);
             }
         }
-        egui_ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        if let Some(ctx) = egui_ctx {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
     }
 
     struct TrayThreadState {
         ctrl: TrayController,
-        egui_ctx: egui::Context,
+        egui_ctx: Option<egui::Context>,
         icon: HIcon,
     }
 
@@ -427,9 +479,9 @@ pub mod platform {
                         !app_hwnd.is_null() && IsWindowVisible(app_hwnd) != 0
                     };
                     if visible {
-                        hide_app_window(&st.egui_ctx, &st.ctrl);
+                        hide_app_window(st.egui_ctx.as_ref(), &st.ctrl);
                     } else {
-                        show_app_window(&st.egui_ctx, &st.ctrl);
+                        show_app_window(st.egui_ctx.as_ref(), &st.ctrl);
                     }
                 } else if ev == WM_RBUTTONUP {
                     apply_win11_menu_theme(st.ctrl.theme_pref.load(Ordering::Relaxed));
@@ -464,7 +516,7 @@ pub mod platform {
             WM_COMMAND => {
                 let id = wparam & 0xFFFF;
                 match id {
-                    ID_OPEN => show_app_window(&st.egui_ctx, &st.ctrl),
+                    ID_OPEN => show_app_window(st.egui_ctx.as_ref(), &st.ctrl),
                     ID_MODE_CURVE | ID_MODE_AUTO | ID_MODE_MAX | ID_MODE_OFF => {
                         let mode = match id {
                             ID_MODE_AUTO => "auto",
@@ -482,14 +534,18 @@ pub mod platform {
                         if let Ok(mut pm) = st.ctrl.pending_mode.lock() {
                             *pm = Some(mode.into());
                         }
-                        st.egui_ctx.request_repaint();
+                        if let Some(ctx) = &st.egui_ctx {
+                            ctx.request_repaint();
+                        }
                     }
                     ID_QUIT => {
                         st.ctrl.want_quit.store(true, Ordering::SeqCst);
                         let mut nid = NotifyIconDataW::zeroed(hwnd, 1);
                         unsafe { Shell_NotifyIconW(NIM_DELETE, &mut nid) };
-                        show_app_window(&st.egui_ctx, &st.ctrl);
-                        st.egui_ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        if let Some(ctx) = &st.egui_ctx {
+                            show_app_window(Some(ctx), &st.ctrl);
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
                         unsafe { PostQuitMessage(0) };
                     }
                     _ => {}
@@ -521,7 +577,7 @@ pub mod platform {
         }
     }
 
-    pub fn spawn_tray_thread(ctrl: TrayController, egui_ctx: egui::Context) {
+    pub fn spawn_tray_thread(ctrl: TrayController, egui_ctx: Option<egui::Context>) {
         thread::spawn(move || {
             apply_win11_menu_theme(ctrl.theme_pref.load(Ordering::Relaxed));
             let icon = load_embedded_icon(32);
@@ -583,11 +639,14 @@ pub mod platform {
     pub fn query_system_dark_mode() -> bool { true }
     pub fn apply_win11_menu_theme(_pref: u8) {}
     pub fn apply_win11_window_chrome(_is_dark: bool, _set_icons: bool) -> bool { true }
-    pub fn show_app_window(_ctx: &egui::Context, ctrl: &TrayController) {
+    pub fn show_app_window(_ctx: Option<&egui::Context>, ctrl: &TrayController) {
         ctrl.window_visible.store(true, std::sync::atomic::Ordering::SeqCst);
     }
-    pub fn hide_app_window(_ctx: &egui::Context, ctrl: &TrayController) {
+    pub fn hide_app_window(_ctx: Option<&egui::Context>, ctrl: &TrayController) {
         ctrl.window_visible.store(false, std::sync::atomic::Ordering::SeqCst);
     }
-    pub fn spawn_tray_thread(_ctrl: TrayController, _ctx: egui::Context) {}
+    pub fn spawn_tray_thread(_ctrl: TrayController, _ctx: Option<egui::Context>) {}
+    pub fn spawn_gui_process() {}
+    pub fn spawn_tray_only() {}
+    pub fn try_acquire_tray_instance() -> bool { true }
 }

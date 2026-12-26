@@ -106,7 +106,7 @@ impl Default for Config {
         Self {
             language: "zh".into(),
             theme: "system".into(),
-            font: "zhisong".into(),
+            font: "stfangsong".into(),
             mode: "curve".into(),
             active_profile: "Balanced".into(),
             fixed_duty: 30,
@@ -182,7 +182,7 @@ impl Config {
             self.theme = "system".into();
         }
         if !matches!(self.font.as_str(), "zhisong" | "wenkai" | "stfangsong" | "system") {
-            self.font = "zhisong".into();
+            self.font = "stfangsong".into();
         }
         self.fixed_duty = self.fixed_duty.min(100);
         self.poll_interval_ms = self.poll_interval_ms.clamp(500, 30_000);

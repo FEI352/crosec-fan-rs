@@ -168,7 +168,8 @@ impl FontPreset {
             "wenkai" => FontPreset::WenKai,
             "stfangsong" => FontPreset::STFangsong,
             "system" => FontPreset::SystemSans,
-            _ => FontPreset::ZhiSong,
+            "zhisong" => FontPreset::ZhiSong,
+            _ => FontPreset::STFangsong,
         }
     }
     fn code(self) -> &'static str {
@@ -912,7 +913,7 @@ impl ChrultrabookApp {
         tray.set_theme_pref(pref_u8);
         tray.set_active_mode(&init_cfg.mode);
         tray::platform::apply_win11_menu_theme(pref_u8);
-        tray::platform::spawn_tray_thread(tray.clone(), cc.egui_ctx.clone());
+        tray::platform::spawn_tray_thread(tray.clone(), Some(cc.egui_ctx.clone()));
 
         let init_theme_t = if init_dark { 1.0 } else { 0.0 };
         let poller = BgPoller::start(
@@ -2460,7 +2461,7 @@ impl ChrultrabookApp {
                     let _ = Command::new("explorer.exe").arg(Config::data_dir()).spawn();
                 }
                 if subtle_button(ui, p, l.t("隐藏到托盘", "Minimize to Tray")).clicked() {
-                    tray::platform::hide_app_window(ui.ctx(), &self.tray);
+                    tray::platform::hide_app_window(Some(ui.ctx()), &self.tray);
                 }
             });
         });
@@ -2504,11 +2505,13 @@ impl eframe::App for ChrultrabookApp {
 
         if ctx.input(|i| i.viewport().close_requested()) {
             if self.minimize_to_tray && !self.tray.want_quit.load(Ordering::Relaxed) {
-                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                tray::platform::hide_app_window(ctx, &self.tray);
-                return;
+                // Lightweight tray: hand over to the thin tray-only process and let this
+                // GUI process exit so the egui/wgpu footprint is released.
+                tray::platform::spawn_tray_only();
+                self.tray.want_quit.store(true, Ordering::SeqCst);
+            } else {
+                self.tray.want_quit.store(true, Ordering::SeqCst);
             }
-            self.tray.want_quit.store(true, Ordering::SeqCst);
         }
 
         let pending = self.tray.pending_mode.lock().ok().and_then(|mut pm| pm.take());
@@ -2798,8 +2801,9 @@ fn apply_font_preset(ctx: &egui::Context, preset: FontPreset) -> Vec<String> {
         FontPreset::STFangsong => vec![("primary_fangsong", fangsong_files), ("fallback_wenkai", wenkai_files), ("fallback_sys", sys_files)],
         FontPreset::SystemSans => vec![("primary_sys", sys_files), ("fallback_wenkai", wenkai_files)],
     };
-    // WenKai loads at most one font: its primary, or system sans if the primary file is absent.
-    let max_fonts = if matches!(preset, FontPreset::WenKai) { 1 } else { 2 };
+    // Load exactly one CJK face: the primary, or the first fallback when the primary
+    // file is absent. A second CJK face costs 10-26 MB of resident font data.
+    let max_fonts = 1;
 
     let mut insert_keys: Vec<String> = Vec::new();
     for (key, candidates) in chain {
@@ -2906,9 +2910,33 @@ fn set_autostart_enabled(enable: bool) -> Result<(), String> {
     }
 }
 
+/// Thin tray-only process: Win32 Shell_NotifyIconW + IPC, no egui/wgpu.
+fn run_tray_only() -> eframe::Result<()> {
+    if !tray::platform::try_acquire_tray_instance() {
+        return Ok(());
+    }
+    let init_cfg = Config::load_or_create(&Config::default_path()).unwrap_or_default();
+    let lang = Lang::from_str(&init_cfg.language);
+    let theme_mode = ThemeMode::from_str(&init_cfg.theme);
+    let pref_u8 = match theme_mode { ThemeMode::Light => 1, ThemeMode::Dark => 2, ThemeMode::System => 0 };
+    let ctrl = TrayController::new(false, lang == Lang::En);
+    ctrl.set_theme_pref(pref_u8);
+    ctrl.set_active_mode(&init_cfg.mode);
+    tray::platform::apply_win11_menu_theme(pref_u8);
+    tray::platform::spawn_tray_thread(ctrl.clone(), None);
+    while !ctrl.want_quit.load(Ordering::Relaxed) {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    Ok(())
+}
+
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = env::args().collect();
     let start_minimized = args.iter().any(|a| a == "--tray" || a == "--minimized");
+    if start_minimized {
+        // Lightweight mode: thin Win32 tray process only (no eframe, no egui, no wgpu).
+        return run_tray_only();
+    }
 
     let icon = egui::IconData {
         rgba: app_icon_rgba_128(),
