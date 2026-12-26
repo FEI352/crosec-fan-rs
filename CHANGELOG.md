@@ -1,3 +1,12 @@
+## v0.2.14 — Settings persistence fix + idle-exit toggle — 2026-12-26
+
+### Fixed
+- **Settings not persisted**: the GUI saves config through the CrosEcFan service (`IpcRequest::SaveConfig` → `Config::save`), and the deployed service binary was older than the GUI, so serde silently dropped the new fields (`gui_idle_timeout_secs`, `mem_log_enabled`) on every save. Ship/update `crosec-fan.exe` together with the GUI; `save_config` now warns when the saved config comes back with fields stripped ("请更新 crosec-fan.exe").
+- **`ui_scale` and `minimize_to_tray` were never in `Config`** (session-only). Both are persisted now, and the saved UI scale is applied at startup.
+
+### Added
+- **Idle-exit checkbox**: `gui_idle_exit_enabled` (default on) next to the timeout field; unticking disables the auto-exit entirely.
+
 ## v0.2.13 — Memory-log context fields + update-check fix — 2026-12-26
 
 ### Fixed

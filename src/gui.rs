@@ -911,6 +911,7 @@ impl ChrultrabookApp {
         let theme_mode = ThemeMode::from_str(&init_cfg.theme);
         let font_preset = FontPreset::from_str(&init_cfg.font);
         let loaded_font_names = apply_font_preset(&cc.egui_ctx, font_preset);
+        cc.egui_ctx.set_pixels_per_point(init_cfg.ui_scale.clamp(0.8, 2.0));
         let system_dark = tray::platform::query_system_dark_mode();
         let init_dark = theme_mode.is_dark(system_dark);
         let pal = if init_dark { Palette::dark() } else { Palette::light() };
@@ -984,9 +985,9 @@ impl ChrultrabookApp {
             batt_synced: false,
             diag_idx: 0,
             diag_output: String::new(),
-            minimize_to_tray: true,
+            minimize_to_tray: init_cfg.minimize_to_tray,
             autostart_enabled: query_autostart_enabled(),
-            ui_scale: 1.0,
+            ui_scale: init_cfg.ui_scale.clamp(0.8, 2.0),
             gui_idle_since: None,
             update_checking: false,
             update_rx: None,
@@ -1093,7 +1094,24 @@ impl ChrultrabookApp {
         match ipc_call(IpcRequest::SaveConfig { token: tok, config: self.cfg.clone() }) {
             Ok(resp) if resp.ok => {
                 self.cfg_dirty = false;
-                self.set_banner(msg);
+                let dropped = resp
+                    .config
+                    .as_ref()
+                    .is_some_and(|saved| {
+                        saved.gui_idle_exit_enabled != self.cfg.gui_idle_exit_enabled
+                            || saved.gui_idle_timeout_secs != self.cfg.gui_idle_timeout_secs
+                            || saved.mem_log_enabled != self.cfg.mem_log_enabled
+                            || (saved.ui_scale - self.cfg.ui_scale).abs() > 0.001
+                            || saved.minimize_to_tray != self.cfg.minimize_to_tray
+                    });
+                if dropped {
+                    self.set_banner(match self.lang {
+                        Lang::Zh => "保存被旧版服务丢弃：请更新 crosec-fan.exe（服务）到同版本".to_string(),
+                        Lang::En => "Saved config was stripped by an older service: update crosec-fan.exe to the same version".to_string(),
+                    });
+                } else {
+                    self.set_banner(msg);
+                }
                 self.poll_snapshot();
             }
             Ok(resp) => self.set_banner(format!("{}: {}", self.lang.t("保存失败", "Save failed"), resp.error)),
@@ -2429,7 +2447,13 @@ impl ChrultrabookApp {
             if let Some(th) = picked_theme { self.set_theme(th); }
             if let Some(lg) = picked_lang { self.set_lang(lg); }
             if let Some(fp) = picked_font { self.set_font(ui.ctx(), fp); }
-            if let Some(sc) = picked_scale { self.ui_scale = sc; ui.ctx().set_pixels_per_point(sc); }
+            if let Some(sc) = picked_scale {
+                self.ui_scale = sc;
+                self.cfg.ui_scale = sc;
+                ui.ctx().set_pixels_per_point(sc);
+                let msg = l.t("已保存界面缩放", "Interface scale saved");
+                self.save_config(msg);
+            }
 
             if !self.loaded_font_names.is_empty() {
                 ui.add_space(8.0);
@@ -2458,14 +2482,35 @@ impl ChrultrabookApp {
                 }
             }
             ui.add_space(6.0);
-            ui.checkbox(&mut self.minimize_to_tray, l.t("关闭窗口时隐藏到系统托盘", "Minimize to tray when closing window"));
+            if ui
+                .checkbox(&mut self.minimize_to_tray, l.t("关闭窗口时隐藏到系统托盘", "Minimize to tray when closing window"))
+                .changed()
+            {
+                self.cfg.minimize_to_tray = self.minimize_to_tray;
+                let msg = l.t("已保存托盘设置", "Tray setting saved");
+                self.save_config(msg);
+            }
             ui.add_space(6.0);
+            let idle_label = l.t("失焦/隐藏后自动退出 GUI", "Auto-exit GUI when unfocused/hidden");
+            let mut idle_changed = ui.checkbox(&mut self.cfg.gui_idle_exit_enabled, idle_label).changed();
+            let idle_enabled = self.cfg.gui_idle_exit_enabled;
+            let secs_label = l.t("超时（秒）", "Timeout (s)");
+            ui.add_space(4.0);
             ui.horizontal(|ui| {
-                ui.label(RichText::new(l.t("失焦/隐藏后自动退出 GUI（秒，0=关闭）", "Auto-exit GUI when unfocused/hidden (s, 0=off)")).size(12.5).color(p.text_secondary));
-                if ui.add(egui::DragValue::new(&mut self.cfg.gui_idle_timeout_secs).range(0..=3600)).changed() {
-                    self.cfg_dirty = true;
-                }
+                ui.add_enabled_ui(idle_enabled, |ui| {
+                    ui.label(RichText::new(secs_label).size(12.5).color(p.text_secondary));
+                    if ui
+                        .add(egui::DragValue::new(&mut self.cfg.gui_idle_timeout_secs).range(5..=3600))
+                        .changed()
+                    {
+                        idle_changed = true;
+                    }
+                });
             });
+            if idle_changed {
+                let msg = l.t("已保存 GUI 空闲退出设置", "GUI idle-exit setting saved");
+                self.save_config(msg);
+            }
 
             ui.add_space(12.0);
             ui.separator();
@@ -2629,7 +2674,10 @@ impl eframe::App for ChrultrabookApp {
 
         // Idle auto-exit: when the window is unfocused or hidden for gui_idle_timeout_secs,
         // hand over to the thin tray process and let this GUI process exit.
-        if self.cfg.gui_idle_timeout_secs > 0 && !self.tray.want_quit.load(Ordering::Relaxed) {
+        if self.cfg.gui_idle_exit_enabled
+            && self.cfg.gui_idle_timeout_secs > 0
+            && !self.tray.want_quit.load(Ordering::Relaxed)
+        {
             let (focused, interacted) = ctx.input(|i| {
                 (
                     i.viewport().focused.unwrap_or(true),

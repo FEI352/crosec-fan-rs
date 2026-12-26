@@ -97,9 +97,15 @@ pub struct Config {
     pub prochot_min_input_ma: u32,
     /// Target safe input current limit (mA) written on heal (clamped below negotiated PD max)
     pub prochot_restore_ma: u32,
+    /// Master switch for the GUI idle auto-exit feature.
+    pub gui_idle_exit_enabled: bool,
     /// Auto-exit the GUI process when its window is unfocused/hidden for this many seconds
     /// (0 = disabled). The thin tray process keeps running.
     pub gui_idle_timeout_secs: u64,
+    /// Persisted UI scale (0.9 / 1.0 / 1.15 / 1.25 / 1.5)
+    pub ui_scale: f32,
+    /// Close button hides the window to the tray instead of quitting
+    pub minimize_to_tray: bool,
     /// Append a memory sample line every 30 s to <config dir>/logs/mem.log
     pub mem_log_enabled: bool,
 }
@@ -129,7 +135,10 @@ impl Default for Config {
             prochot_guard_enabled: true,
             prochot_min_input_ma: 1000,
             prochot_restore_ma: 2850,
+            gui_idle_exit_enabled: true,
             gui_idle_timeout_secs: 60,
+            ui_scale: 1.0,
+            minimize_to_tray: true,
             mem_log_enabled: true,
         }
     }
@@ -196,6 +205,7 @@ impl Config {
         self.hysteresis_c = self.hysteresis_c.clamp(0.0, 15.0);
         self.max_step_down = self.max_step_down.clamp(1, 100);
         self.gui_idle_timeout_secs = self.gui_idle_timeout_secs.min(3600);
+        self.ui_scale = self.ui_scale.clamp(0.8, 2.0);
         self.emergency_temp_c = self.emergency_temp_c.clamp(70.0, 105.0);
         self.keepalive_sec = self.keepalive_sec.clamp(5, 300);
         if let Some(ref mut kb) = self.keyboard_backlight {
