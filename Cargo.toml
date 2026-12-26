@@ -20,13 +20,13 @@ required-features = ["gui"]
 
 [features]
 default = []
-gui = ["dep:eframe", "dep:wgpu"]
+gui = ["dep:eframe"]
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "0.8"
-eframe = { version = "0.38", optional = true, default-features = false, features = ["default_fonts", "wgpu"] }
+eframe = { version = "0.31", optional = true, default-features = false, features = ["default_fonts", "glow"] }
 
 [profile.release]
 opt-level = "z"
@@ -36,4 +36,4 @@ strip = true
 panic = "abort"
 
 [target.'cfg(windows)'.dependencies]
-wgpu = { version = "30", optional = true, default-features = false, features = ["dx12"] }
+wgpu = { version = "24", optional = true, default-features = false, features = ["dx12"] }

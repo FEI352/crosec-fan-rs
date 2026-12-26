@@ -2944,38 +2944,8 @@ fn main() -> eframe::Result<()> {
         height: 128,
     };
 
-    let mut wgpu_options = eframe::egui_wgpu::WgpuConfiguration::default();
-    #[cfg(windows)]
-    {
-        if let eframe::egui_wgpu::WgpuSetup::CreateNew(ref mut create_new) = wgpu_options.wgpu_setup {
-            // Native DX12 Flip-Model swapchain eliminates legacy OpenGL WGL black-line resize tearing under Win11 DWM
-            create_new.instance_descriptor.backends = eframe::wgpu::Backends::DX12;
-            create_new.instance_descriptor.backend_options.dx12.shader_compiler = eframe::wgpu::Dx12Compiler::Fxc;
-            create_new.power_preference = eframe::wgpu::PowerPreference::LowPower;
-            // memory_hints lives on the device descriptor. Mirror egui-wgpu's default limits exactly
-            // (including max_texture_dimension_2d: 8192) but ask gpu-allocator for MemoryUsage
-            // instead of its Performance default (256 MiB device / 64 MiB host block reservations).
-            create_new.device_descriptor = Arc::new(|adapter| {
-                let base_limits = if adapter.get_info().backend == eframe::wgpu::Backend::Gl {
-                    eframe::wgpu::Limits::downlevel_webgl2_defaults()
-                } else {
-                    eframe::wgpu::Limits::default()
-                };
-                eframe::wgpu::DeviceDescriptor {
-                    label: Some("egui wgpu device"),
-                    required_features: eframe::wgpu::Features::default(),
-                    required_limits: eframe::wgpu::Limits {
-                        max_texture_dimension_2d: 8192,
-                        ..base_limits
-                    },
-                    memory_hints: eframe::wgpu::MemoryHints::MemoryUsage,
-                }
-            });
-        }
-    }
     let options = eframe::NativeOptions {
-        renderer: eframe::Renderer::Wgpu,
-        wgpu_options,
+        renderer: eframe::Renderer::Glow,
         viewport: egui::ViewportBuilder::default()
             .with_title(APP_WINDOW_TITLE)
             .with_inner_size([960.0, 690.0])
