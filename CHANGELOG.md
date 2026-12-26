@@ -4,6 +4,9 @@
 - **GUI idle auto-exit**: `config.toml` `gui_idle_timeout_secs` (default 60, 0 = off). When the GUI window is unfocused or hidden for that many seconds, the GUI process hands over to the thin tray process and exits; any interaction resets the timer. Also exposed in Settings → Startup & Tray.
 - **Version + Check for Updates**: Settings → About & Updates shows `v0.2.12` and a button that queries `https://api.github.com/repos/FEI352/crosec-fan-rs/releases/latest` (via `curl.exe`), reporting "已是最新版本" or "发现新版本 vX.Y.Z" with an "Open Releases" button.
 
+### Added (cont.)
+- **Memory logger**: every 30 s appends `time mode pid ws private peak_ws handles threads` to `%ProgramData%\\crosec-fan\\logs\\mem.log` (config `mem_log_enabled`, default on; toggle + "Open Log Folder" in Settings → About & Updates).
+
 ### Fixed
 - **Icon missing in CI builds**: `build.rs` only embedded `assets/app.rc` for the GNU target (`windres`). GitHub Actions builds with MSVC, so the PE had no icon (blank Task Manager icon). `build.rs` now compiles the icon with `winres` for MSVC too.
 

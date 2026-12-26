@@ -100,6 +100,8 @@ pub struct Config {
     /// Auto-exit the GUI process when its window is unfocused/hidden for this many seconds
     /// (0 = disabled). The thin tray process keeps running.
     pub gui_idle_timeout_secs: u64,
+    /// Append a memory sample line every 30 s to <config dir>/logs/mem.log
+    pub mem_log_enabled: bool,
 }
 
 impl Default for Config {
@@ -128,6 +130,7 @@ impl Default for Config {
             prochot_min_input_ma: 1000,
             prochot_restore_ma: 2850,
             gui_idle_timeout_secs: 60,
+            mem_log_enabled: true,
         }
     }
 }

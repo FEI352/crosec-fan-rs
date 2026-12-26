@@ -1,5 +1,6 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod memlog;
 mod tray;
 
 use crosec_fan::config::{Config, CurvePoint, FanProfile};
@@ -915,6 +916,8 @@ impl ChrultrabookApp {
         let pal = if init_dark { Palette::dark() } else { Palette::light() };
         apply_fluent_theme(&cc.egui_ctx, &pal, init_dark);
 
+        memlog::set_enabled(init_cfg.mem_log_enabled);
+        memlog::spawn("gui");
         let tray = TrayController::new(!start_minimized, lang == Lang::En);
         let pref_u8 = match theme_mode { ThemeMode::Light => 1, ThemeMode::Dark => 2, ThemeMode::System => 0 };
         tray.set_theme_pref(pref_u8);
@@ -2511,6 +2514,30 @@ impl ChrultrabookApp {
                 ui.add_space(6.0);
                 ui.label(RichText::new(status).size(12.0).color(p.text_muted));
             }
+            ui.add_space(10.0);
+            ui.separator();
+            ui.add_space(8.0);
+            if ui
+                .checkbox(
+                    &mut self.cfg.mem_log_enabled,
+                    l.t("记录内存日志（每 30 秒写入 logs/mem.log）", "Log memory usage every 30 s (logs/mem.log)"),
+                )
+                .changed()
+            {
+                memlog::set_enabled(self.cfg.mem_log_enabled);
+                self.cfg_dirty = true;
+            }
+            ui.add_space(4.0);
+            ui.label(RichText::new(format!("{}: {}", l.t("日志文件", "Log file"), memlog::log_path().display())).size(11.5).color(p.text_muted));
+            ui.add_space(4.0);
+            if subtle_button(ui, p, l.t("打开日志目录", "Open Log Folder")).clicked() {
+                #[cfg(windows)]
+                {
+                    let dir = memlog::log_dir();
+                    let _ = fs::create_dir_all(&dir);
+                    let _ = Command::new("explorer.exe").arg(dir).spawn();
+                }
+            }
         });
     }
 
@@ -3066,6 +3093,8 @@ fn run_tray_only() -> eframe::Result<()> {
     let lang = Lang::from_str(&init_cfg.language);
     let theme_mode = ThemeMode::from_str(&init_cfg.theme);
     let pref_u8 = match theme_mode { ThemeMode::Light => 1, ThemeMode::Dark => 2, ThemeMode::System => 0 };
+    memlog::set_enabled(init_cfg.mem_log_enabled);
+    memlog::spawn("tray");
     let ctrl = TrayController::new(false, lang == Lang::En);
     ctrl.set_theme_pref(pref_u8);
     ctrl.set_active_mode(&init_cfg.mode);
