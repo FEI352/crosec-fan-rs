@@ -940,6 +940,8 @@ impl ChrultrabookApp {
             init_cfg.keyboard_backlight_lock,
             init_cfg.keyboard_backlight_idle_sec,
         );
+        let init_minimize_to_tray = init_cfg.minimize_to_tray;
+        let init_ui_scale = init_cfg.ui_scale.clamp(0.8, 2.0);
         let init_kb_slider = init_cfg.keyboard_backlight.unwrap_or(50);
         let init_kb_synced = init_cfg.keyboard_backlight.is_some();
         let mut app = Self {
@@ -985,9 +987,9 @@ impl ChrultrabookApp {
             batt_synced: false,
             diag_idx: 0,
             diag_output: String::new(),
-            minimize_to_tray: init_cfg.minimize_to_tray,
+            minimize_to_tray: init_minimize_to_tray,
             autostart_enabled: query_autostart_enabled(),
-            ui_scale: init_cfg.ui_scale.clamp(0.8, 2.0),
+            ui_scale: init_ui_scale,
             gui_idle_since: None,
             update_checking: false,
             update_rx: None,
